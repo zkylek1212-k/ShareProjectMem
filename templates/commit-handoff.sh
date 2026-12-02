@@ -7,7 +7,7 @@ CALLER_DIR="${SPM_CALLER_ROOT:-$(git rev-parse --show-toplevel 2>/dev/null || pw
 MEM="$(cd -- "$(dirname "$0")" && pwd)"
 MASTER="$MEM/handoff.md"
 PROJREAL="$(cd -- "$MEM/.." && pwd -P)"
-MEMREAL="$(cd -- "$MEM" && pwd -P)"
+MEMREAL="$(cd -P -- "$MEM" && pwd -P)"
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 base="" draft="" branch="" message=""
@@ -66,36 +66,112 @@ added_lines() {
 }
 char_count() { LC_ALL=C tr -d '\200-\277' < "$1" | wc -c | tr -d '[:space:]'; }
 
+platform="$(uname -s)"
 path_key() {
-  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
+  local native
+  case "$platform" in
+    MINGW*|MSYS*|CYGWIN*)
+      native="$(cygpath -am "$1")" || return 1
+      printf '%s' "$native" | tr '[:upper:]' '[:lower:]' ;;
+    Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
-temp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
-runtime_root="$(cd -- "${XDG_RUNTIME_DIR:-$temp_root}" && pwd -P)"
-for dir in "$temp_root" "$runtime_root"; do
-  case "$(path_key "$dir")/" in "$(path_key "$MEMREAL")/"*) die "Use a local temporary directory outside the memory store." ;; esac
+cloud_root="" MEMTOP="" TOPREAL=""
+dir="$MEMREAL"
+while :; do
+  if [ -f "$dir/.workbench-memory.json" ]; then cloud_root="$dir"; break; fi
+  parent="$(dirname -- "$dir")"
+  [ "$parent" != "$dir" ] || break
+  dir="$parent"
 done
-snapshot="" candidate="" stage="" claim="" owned_claim="" recovery=""
-release_claim() {
-  if [ -n "$owned_claim" ]; then
-    rm -f -- "$owned_claim/pid"
-    rmdir -- "$owned_claim"
-    owned_claim=""
+if [ -z "$cloud_root" ] && MEMTOP="$(git -C "$MEMREAL" rev-parse --show-toplevel 2>/dev/null)"; then
+  TOPREAL="$(cd -P -- "$MEMTOP" && pwd -P)" || die "Could not resolve the Git memory store."
+  if [ "$(path_key "$TOPREAL")" = "$(path_key "$PROJREAL")" ]; then TOPREAL=""; fi
+fi
+sync_key="$(path_key "${cloud_root:-${TOPREAL:-$MEMREAL}}")"
+mem_key="$(path_key "$MEMREAL")"
+outside_store() {
+  local key
+  key="$(path_key "$1")" || return 1
+  case "$key/" in "${sync_key%/}/"*|"${mem_key%/}/"*) return 1 ;; esac
+}
+physical_dir() {
+  local dir="$1" parent leaf
+  case "$platform" in MINGW*|MSYS*|CYGWIN*) dir="${dir//\\//}" ;; esac
+  if [ -d "$dir" ]; then
+    (CDPATH= cd -P -- "$dir" && pwd -P)
+  elif [ ! -e "$dir" ] && [ ! -L "${dir%/}" ]; then
+    parent="$(dirname -- "$dir")"
+    leaf="$(basename -- "$dir")"
+    case "$leaf" in .|..|/) return 1 ;; esac
+    [ "$parent" != "$dir" ] && parent="$(physical_dir "$parent")" || return 1
+    printf '%s/%s\n' "${parent%/}" "$leaf"
+  else
+    return 1
   fi
 }
-release_recovery() {
-  if [ -n "$recovery" ]; then
-    if [ -d "$recovery/dead" ]; then
-      rm -f -- "$recovery/dead/pid"
-      rmdir -- "$recovery/dead"
-    fi
-    rmdir -- "$recovery"
-    recovery=""
+home_dir="${HOME:-${USERPROFILE:-}}"
+claim_base="${SPM_CAS_DIR:-${home_dir:+$home_dir/.cache/shared-project-memory/cas}}"
+[ -n "$claim_base" ] && claim_base="$(physical_dir "$claim_base" 2>/dev/null)" && outside_store "$claim_base" \
+  || die "Use a local claim directory (SPM_CAS_DIR) outside the memory store."
+# shortcut: claims coordinate local writers, use store-side CAS for cross-machine writers.
+if command -v sha256sum >/dev/null 2>&1; then
+  digest="$(printf '%s' "$mem_key" | sha256sum)"
+else
+  digest="$(printf '%s' "$mem_key" | shasum -a 256)"
+fi
+claim_root="$(physical_dir "$claim_base/spm-cas-${digest%% *}" 2>/dev/null)" && outside_store "$claim_root" \
+  || die "Use a local claim directory (SPM_CAS_DIR) outside the memory store."
+temp_root=""
+home_temp="${home_dir:+$home_dir/.cache/shared-project-memory/tmp}"
+for dir in "${TMPDIR:-/tmp}" /tmp "${LOCALAPPDATA:+$LOCALAPPDATA/Temp}"; do
+  if [ -d "$dir" ] && root="$(physical_dir "$dir" 2>/dev/null)" && outside_store "$root"; then
+    temp_root="$root"
+    break
   fi
+done
+if [ -z "$temp_root" ] && [ -n "$home_temp" ] &&
+   root="$(physical_dir "$home_temp" 2>/dev/null)" && outside_store "$root"; then
+  (umask 077; mkdir -p -- "$root") && temp_root="$root"
+fi
+[ -n "$temp_root" ] || die "Use a local temporary directory outside the memory store."
+
+snapshot="" candidate="" stage="" owner_file="" owner_dir="" owned_claim="" held_guard=""
+remove_claim() {
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    rm -f -- "$1/pid"
+    rmdir -- "$1"
+  else
+    rm -f -- "$1"
+  fi
+}
+release_claim() {
+  local releasing="$owned_claim"
+  [ -n "$releasing" ] || return 0
+  owned_claim=""
+  if [ -d "$releasing" ]; then
+    mv -- "$releasing" "$owner_file.released"
+    remove_claim "$owner_file.released"
+  else
+    rm -f -- "$releasing"
+  fi
+}
+release_guard() {
+  local releasing="$held_guard"
+  [ -n "$releasing" ] || return 0
+  remove_claim "$releasing/dead"
+  held_guard=""
+  rmdir -- "$releasing"
 }
 cleanup() {
-  rm -f -- "$snapshot" "$candidate" "$stage"
   release_claim
-  release_recovery
+  release_guard
+  if [ -n "$owner_dir" ]; then
+    remove_claim "$owner_dir/rev-$next"
+    rmdir -- "$owner_dir"
+  fi
+  rm -f -- "$snapshot" "$candidate" "$stage" "$owner_file"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -144,50 +220,77 @@ check_base() {
   current="$(rev "$MASTER")"
   [ "$base" = "$current" ] || conflict "$current"
 }
+claim_owner() {
+  if [ -L "$claim" ]; then return 0
+  elif [ -f "$claim" ]; then cat -- "$claim"
+  elif [ -f "$claim/pid" ]; then cat -- "$claim/pid"
+  fi 2>/dev/null || true
+}
+claim_exists() { [ -e "$claim" ] || [ -L "$claim" ]; }
+take_guard() {
+  mkdir -- "$guard" 2>/dev/null || return 1
+  held_guard="$guard"
+}
+publish_claim() {
+  if "${link_command[@]}" "$owner_file" "$claim" 2>/dev/null; then
+    owned_claim="$claim"
+    return 0
+  fi
+  if claim_exists; then return 1; fi
+  if [ -z "$owner_dir" ]; then
+    owner_dir="$(mktemp -d "$claim_root/.owner-dir.XXXXXX")" || die "Could not prepare handoff claim."
+    mkdir -- "$owner_dir/rev-$next" &&
+      cp -- "$owner_file" "$owner_dir/rev-$next/pid" || die "Could not prepare handoff claim owner."
+  fi
+  # A directory rename cannot replace another writer's nonempty claim.
+  if mv -- "$owner_dir/rev-$next" "$claim_root/" 2>/dev/null; then
+    owned_claim="$claim"
+    return 0
+  fi
+  check_base
+  claim_exists || die "Could not publish handoff claim."
+  return 1
+}
 wait_for_claim() {
-  local deadline=$((SECONDS + 2))
-  while [ "$SECONDS" -lt "$deadline" ] && [ -d "$claim" ]; do
+  local owner="$1" pid token deadline=$((SECONDS + 2))
+  while claim_exists && [ "$(claim_owner)" = "$owner" ] && [ "$SECONDS" -lt "$deadline" ]; do
     check_base
     sleep 0.05
   done
   check_base
+  claim_exists && [ "$(claim_owner)" = "$owner" ] || return 0
+  read -r pid token <<< "$owner"
+  if [[ ! "$pid" =~ ^[1-9][0-9]*$ || ! "$token" =~ ^[a-zA-Z0-9]*$ ]] || ! kill -0 "$pid" 2>/dev/null; then
+    if take_guard; then
+      # Another recoverer may already have replaced this claim.
+      if claim_exists && [ "$(claim_owner)" = "$owner" ]; then
+        mv -- "$claim" "$held_guard/dead" || die "Could not move stale handoff claim."
+      fi
+      release_guard
+      return 0
+    fi
+    # Give the current recoverer time to replace the stale claim.
+    deadline=$((SECONDS + 2))
+    while [ -d "$guard" ] && [ "$SECONDS" -lt "$deadline" ]; do
+      check_base
+      sleep 0.05
+    done
+    [ -d "$guard" ] || return 0
+  fi
+  check_base
+  die "Handoff revision $next is still being claimed. Keep your draft and retry."
 }
-# shortcut: claims are local to this runtime directory, use store-side CAS for cross-machine writers.
-if command -v sha256sum >/dev/null 2>&1; then
-  digest="$(path_key "$MEMREAL" | sha256sum)"
-else
-  digest="$(path_key "$MEMREAL" | shasum -a 256)"
-fi
-claim_root="$runtime_root/spm-cas-${digest%% *}"
 (umask 077; mkdir -p -- "$claim_root")
 claim="$claim_root/rev-$next"
-if ! mkdir -- "$claim" 2>/dev/null; then
-  initial_owner="$(cat -- "$claim/pid" 2>/dev/null || true)"
-  wait_for_claim
-  owner="$(cat -- "$claim/pid" 2>/dev/null || true)"
-  read -r pid token <<< "$owner"
-  if [[ "$pid" =~ ^[1-9][0-9]*$ && "$token" =~ ^[a-zA-Z0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null; then
-    # Serialize recovery for this particular owner and recheck after winning it.
-    guard="$claim_root/reap-$next-$pid-$token"
-    if mkdir -- "$guard" 2>/dev/null; then
-      recovery="$guard"
-      if [ "$(cat -- "$claim/pid" 2>/dev/null)" = "$owner" ]; then
-        mv -- "$claim" "$recovery/dead"
-      fi
-      release_recovery
-    fi
-  fi
-  if ! mkdir -- "$claim" 2>/dev/null; then
-    if [ -n "${guard:-}" ] || [ -z "$owner" ] || [ "$owner" != "$initial_owner" ]; then
-      # Another contender may be installing the recovered revision.
-      wait_for_claim
-    fi
-    check_base
-    die "Handoff revision $next is still being claimed. Keep your draft and retry."
-  fi
+guard="$claim_root/reap-$next"
+owner_file="$(mktemp "$claim_root/.owner.XXXXXX")"
+printf '%s %s\n' "$$" "${owner_file##*.}" > "$owner_file"
+if command -v link >/dev/null 2>&1; then
+  link_command=(link)
+else
+  link_command=(ln -T --)
 fi
-owned_claim="$claim"
-printf '%s %s\n' "$$" "${candidate##*.}" > "$owned_claim/pid"
+while ! publish_claim; do wait_for_claim "$(claim_owner)"; done
 check_base
 stage="$(mktemp "$MEM/.handoff.md.tmp.XXXXXX")"
 cat -- "$candidate" > "$stage"
@@ -199,26 +302,17 @@ if [ "$size" -gt 500 ]; then
 fi
 [ ! -f "$MEM/sync-entry-files.sh" ] || bash "$MEM/sync-entry-files.sh" --all-worktrees >/dev/null
 
-case "$(path_key "$MEMREAL")" in
+case "$mem_key" in
   "$(path_key "$PROJREAL/.project-memory")")
     echo "Not linked: the handoff is saved on this machine only. To share it between computers, run the plugin's memory-sync.sh link."
     exit 0 ;;
 esac
 
-d="$MEMREAL"
-while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "$(dirname "$d")" ]; do
-  if [ -f "$d/.workbench-memory.json" ]; then
-    echo "Saved in the synced folder ($d); your cloud drive uploads it. Nothing else to do."
-    exit 0
-  fi
-  d="$(dirname "$d")"
-done
-
-MEMTOP="$(git -C "$MEMREAL" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "$MEMTOP" ] || [ "$(path_key "$(cd -- "$MEMTOP" && pwd -P)")" = "$(path_key "$PROJREAL")" ]; then
-  die "The memory folder is linked but is neither a synced folder nor a git repository. Check it with memory-sync.sh status."
+if [ -n "$cloud_root" ]; then
+  echo "Saved in the synced folder ($cloud_root); your cloud drive uploads it. Nothing else to do."
+  exit 0
 fi
-TOPREAL="$(cd -- "$MEMTOP" && pwd -P)"
+[ -n "$TOPREAL" ] || die "The memory folder is linked but is neither a synced folder nor a git repository. Check it with memory-sync.sh status."
 REL="${MEMREAL#"$TOPREAL"/}"
 g() { git -C "$MEMTOP" "$@"; }
 

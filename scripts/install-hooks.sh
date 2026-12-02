@@ -1,4 +1,16 @@
 # Source after resolving project_roots.
+tracked_hook() {
+  git -C "$1" ls-files --error-unmatch -- "$2" >/dev/null 2>&1 ||
+    git -C "$1" cat-file -e "HEAD:$2" 2>/dev/null
+}
+
+manual_hook() {
+  if [ ! -e "$GIT_COMMON_DIR/spm-manual-$2" ]; then
+    printf 'Tracked hook %s left in place. Chain the ShareProjectMem hook manually using "%s/%s".\n' "$1" "$T" "$2" >&2
+    touch "$GIT_COMMON_DIR/spm-manual-$2" || return 1
+  fi
+}
+
 install_hooks() {
   local configured chained global_path dir root hook repo prefix rel target temp backup mode=absolute search original use_common=0
   local exclude="$GIT_COMMON_DIR/info/exclude"
@@ -25,11 +37,12 @@ install_hooks() {
     for root in "$MAIN_ROOT" "$CALLER_ROOT"; do
       if [ -n "$(git -C "$root" ls-files -- "$chained"; git -C "$root" ls-tree -r --name-only HEAD -- "$chained" 2>/dev/null)" ]; then
         mode=relative
-        if [ ! -e "$GIT_COMMON_DIR/spm-relative-hooks" ]; then
-          printf 'Tracked hooks in %s are chained through the common Git hooks. Original files remain in place.\n' "$chained" >&2
-          touch "$GIT_COMMON_DIR/spm-relative-hooks" || return 1
-        fi
       fi
+      for hook in pre-commit post-checkout; do
+        if tracked_hook "$root" "$chained/$hook"; then
+          manual_hook "$root/$chained/$hook" "$hook" || return 1
+        fi
+      done
     done
     if [ "$chained" != .githooks ]; then mode=relative; fi
     sources+=("$MAIN_ROOT/$chained" "$CALLER_ROOT/$chained")
@@ -44,11 +57,18 @@ install_hooks() {
       fi
     done
   fi
-  if { [ "$mode" = global ] || [ "$mode" = legacy ]; } && [ -n "$global_path" ]; then
+  if [ "$mode" != absolute ] && [ -n "$global_path" ]; then
     case "$global_path" in
       /*|[A-Za-z]:/*|[A-Za-z]:\\*) sources+=("$global_path") ;;
       *) sources+=("$MAIN_ROOT/$global_path" "$CALLER_ROOT/$global_path") ;;
     esac
+  fi
+  if [ -n "$chained" ] || [ "$use_common" = 1 ] || { [ "$mode" = global ] && [ -n "$global_path" ]; }; then
+    hooks+=(applypatch-msg pre-applypatch post-applypatch pre-merge-commit prepare-commit-msg
+      commit-msg post-commit pre-rebase post-merge pre-push pre-receive update proc-receive
+      post-receive post-update reference-transaction push-to-checkout pre-auto-gc post-rewrite
+      sendemail-validate fsmonitor-watchman p4-changelist p4-prepare-changelist p4-post-changelist
+      p4-pre-submit post-index-change)
   fi
   for search in "${sources[@]}"; do
     for original in "$search"/*; do
@@ -68,12 +88,8 @@ install_hooks() {
   for hook in "${hooks[@]}"; do
     target="$dir/$hook"
     rel="$prefix$hook"
-    if [ -n "$repo" ] && \
-       { git -C "$repo" ls-files --error-unmatch -- "$rel" >/dev/null 2>&1 || git -C "$repo" cat-file -e "HEAD:$rel" 2>/dev/null; }; then
-      if [ ! -e "$GIT_COMMON_DIR/spm-manual-$hook" ]; then
-        printf 'Tracked hook %s left in place. Chain the ShareProjectMem hook manually using "%s/%s".\n' "$target" "$T" "$hook" >&2
-        touch "$GIT_COMMON_DIR/spm-manual-$hook" || return 1
-      fi
+    if [ -n "$repo" ] && tracked_hook "$repo" "$rel"; then
+      manual_hook "$target" "$hook" || return 1
       continue
     fi
     if [ -d "$target" ]; then
@@ -92,6 +108,7 @@ install_hooks() {
     {
       printf '#!/usr/bin/env bash\n# ShareProjectMem hook\n'
       printf 'mode=%s\n' "$mode"
+      declare -f tracked_hook
       cat <<'HOOK'
 hook="${0##*/}"
 hook_dir="$(cd -- "$(dirname "$0")" && pwd -P)"
@@ -117,18 +134,24 @@ run_original() {
     fi
   fi
 }
-if [ "$mode" = relative ] || [ "$mode" = legacy ]; then
+if [ "$mode" != absolute ]; then
   chained="$(git config --local --path --get spm.chainedHooksPath 2>/dev/null)"
   if [ -n "$chained" ]; then
-    original="$PWD/$chained/$hook"
-    if [ ! -f "$original" ]; then
+    relative="$chained/$hook"
+    original="$PWD/$relative"
+    if [ -e "$original" ] || [ -L "$original" ]; then
+      run_original "$original" "$@"
+      if tracked_hook "$PWD" "$relative"; then exit 0; fi
+    else
       IFS= read -r main < <(git worktree list --porcelain)
-      original="${main#worktree }/$chained/$hook"
+      main="${main#worktree }"
+      original="$main/$relative"
+      if [ -n "$main" ] && [ -f "$original" ] && [ -x "$original" ] &&
+         ! (unset $(git rev-parse --local-env-vars); tracked_hook "$main" "$relative"); then
+        run_original "$original" "$@"
+      fi
     fi
-    run_original "$original" "$@"
   fi
-fi
-if [ "$mode" = global ] || [ "$mode" = legacy ]; then
   global_path="$(git config --global --path --get core.hooksPath 2>/dev/null)"
   if [ -n "$global_path" ]; then run_original "$global_path/$hook" "$@"; fi
 fi

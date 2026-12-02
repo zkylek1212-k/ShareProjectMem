@@ -3,7 +3,6 @@ set -e
 HERE="$(cd -- "$(dirname "$0")/.." && pwd -P)"
 SYNC="$HERE/scripts/memory-sync.sh"
 source "$HERE/tests/fixture.sh"
-export XDG_RUNTIME_DIR="$T"
 
 MAIN="$T/Local project"; A="$T/Worktree A"; B="$T/Worktree B"
 repo "$MAIN"
@@ -79,18 +78,26 @@ reject_legacy_secret "$MASTER"
 
 # Pause the first writer at rename until the other writer reaches the claim.
 RACE="$T/Racing project"; SHIMS="$T/Overlap commands"
+CAS_HOME="$T/CAS home"
 repo "$RACE"
 (cd "$RACE" && bash "$HERE/install.sh" >/dev/null)
 RACE_MEM="$RACE/.project-memory"
-mkdir "$SHIMS"
+mkdir "$SHIMS" "$CAS_HOME"
+mkdir "$T"/{left,right}-{tmp,runtime}
 export REAL_MV="$(command -v mv)" REAL_SLEEP="$(command -v sleep)" REAL_GREP="$(command -v grep)"
+export REAL_MKDIR="$(command -v mkdir)" REAL_RMDIR="$(command -v rmdir)"
 export CAS_GATE="$T/Overlap gate" CHECK_MEM="$RACE_MEM"
 cat > "$SHIMS/mv" <<'SH'
 #!/usr/bin/env bash
 case "$3" in
   */.handoff.md.tmp.*)
-    for ((attempt=0; attempt<80; attempt++)); do
-      [ ! -f "$CAS_GATE" ] || break
+    if [ "${CAS_RECOVERER:-}" = left ]; then
+      read -r pid token < "$CAS_STALE_CLAIM" &&
+        [[ "$pid" =~ ^[1-9][0-9]*$ && "$token" =~ ^[a-zA-Z0-9]+$ && "$token" != stale ]] || exit 98
+      printf '%s %s\n' "$pid" "$token" > "$CAS_GATE.owner"
+    fi
+    deadline=$((SECONDS + 25))
+    while [ ! -f "$CAS_GATE" ] && [ "$SECONDS" -lt "$deadline" ]; do
       "$REAL_SLEEP" 0.05
     done
     [ -f "$CAS_GATE" ] || exit 99 ;;
@@ -99,7 +106,7 @@ exec "$REAL_MV" "$@"
 SH
 cat > "$SHIMS/sleep" <<'SH'
 #!/usr/bin/env bash
-if [ "$1" = 0.05 ]; then touch "$CAS_GATE"; fi
+if [ "$1" = 0.05 ] && [ -z "${CAS_RECOVERER:-}" ]; then touch "$CAS_GATE"; fi
 exec "$REAL_SLEEP" "$@"
 SH
 cat > "$SHIMS/grep" <<'SH'
@@ -119,7 +126,8 @@ race() {
   rm -f "$CAS_GATE"
   (
     cd "$RACE"
-    export PATH="$SHIMS:$PATH"
+    export PATH="$SHIMS:$PATH" TMPDIR="$T/left-tmp" XDG_RUNTIME_DIR="$T/left-runtime"
+    export HOME="$CAS_HOME" SPM_CAS_DIR=
     if [ "$left_mode" = legacy ]; then
       bash "$RACE_MEM/commit-handoff.sh" --base-rev "$base" --branch left
     else
@@ -127,7 +135,8 @@ race() {
     fi
   ) >"$T/left log" 2>&1 &
   left=$!
-  (cd "$RACE" && PATH="$SHIMS:$PATH" bash "$RACE_MEM/commit-handoff.sh" --base-rev "$base" --branch right --file "$T/right") >"$T/right log" 2>&1 &
+  (cd "$RACE" && PATH="$SHIMS:$PATH" TMPDIR="$T/right-tmp" XDG_RUNTIME_DIR="$T/right-runtime" HOME="$CAS_HOME" SPM_CAS_DIR= \
+    bash "$RACE_MEM/commit-handoff.sh" --base-rev "$base" --branch right --file "$T/right") >"$T/right log" 2>&1 &
   right=$!
   wait "$left" || left_code=$?
   wait "$right" || right_code=$?
@@ -151,26 +160,59 @@ race 1 legacy
 
 # Several contenders can see the same stale PID. Only one may remove that claim.
 race_dir="$(cd "$RACE_MEM" && pwd -P)"
-case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) race_dir="$(printf '%s' "$race_dir" | tr '[:upper:]' '[:lower:]')" ;; esac
+platform="$(uname -s)"
+case "$platform" in MINGW*|MSYS*|CYGWIN*) race_dir="$(display_path "$race_dir")" ;; esac
+case "$platform" in
+  MINGW*|MSYS*|CYGWIN*|Darwin) race_dir="$(printf '%s' "$race_dir" | tr '[:upper:]' '[:lower:]')" ;;
+esac
 if command -v sha256sum >/dev/null 2>&1; then
   digest="$(printf '%s' "$race_dir" | sha256sum)"
 else
   digest="$(printf '%s' "$race_dir" | shasum -a 256)"
 fi
-race_claim="$XDG_RUNTIME_DIR/spm-cas-${digest%% *}/rev-3"
-mkdir "$race_claim"
+race_claim_base="$CAS_HOME/.cache/shared-project-memory/cas"
+race_claim_root="$race_claim_base/spm-cas-${digest%% *}"
+race_claim="$race_claim_root/rev-3"
 (exit 0) &
 dead_pid=$!
 wait "$dead_pid"
-printf '%s\n' "$dead_pid" > "$race_claim/pid"
+printf '%s stale\n' "$dead_pid" > "$race_claim"
+rm -f "$CAS_GATE"
+# Let both contenders reach the reap guard for the stale owner, then delay the
+# second guard acquisition until the first writer publishes its replacement.
+cat > "$SHIMS/mkdir" <<'SH'
+#!/usr/bin/env bash
+case "${CAS_RECOVERER:-}:$2" in
+  left:*/reap-3) marker="$CAS_GATE.ready" ;;
+  right:*/reap-3) touch "$CAS_GATE.ready"; marker="$CAS_GATE.owner" ;;
+esac
+if [ -n "${marker:-}" ]; then
+  deadline=$((SECONDS + 25))
+  while [ ! -e "$marker" ] && [ "$SECONDS" -lt "$deadline" ]; do "$REAL_SLEEP" 0.05; done
+  [ -e "$marker" ] || exit 97
+fi
+exec "$REAL_MKDIR" "$@"
+SH
+cat > "$SHIMS/rmdir" <<'SH'
+#!/usr/bin/env bash
+case "${CAS_RECOVERER:-}:$2" in
+  right:*/reap-3)
+    read -r expected < "$CAS_GATE.owner" &&
+      read -r actual < "$CAS_STALE_CLAIM" && [ "$actual" = "$expected" ] || exit 96
+    touch "$CAS_GATE" ;;
+esac
+exec "$REAL_RMDIR" "$@"
+SH
+chmod +x "$SHIMS/mkdir" "$SHIMS/rmdir"
 workers=() successes=0 conflicts=0
-for writer in left right third; do
+writers=(left right)
+for writer in "${writers[@]}"; do
   printf '## State\n- Done: %s contents\n' "$writer" > "$T/$writer"
-  (cd "$RACE" && bash "$RACE_MEM/commit-handoff.sh" --base-rev 2 --branch "$writer" --file "$T/$writer") >"$T/$writer recovery" 2>&1 &
+  (cd "$RACE" && PATH="$SHIMS:$PATH" CAS_RECOVERER="$writer" CAS_STALE_CLAIM="$race_claim" SPM_CAS_DIR="$race_claim_base" \
+    bash "$RACE_MEM/commit-handoff.sh" --base-rev 2 --branch "$writer" --file "$T/$writer") >"$T/$writer recovery" 2>&1 &
   workers+=("$!")
 done
-for i in 0 1 2; do
-  writers=(left right third)
+for i in "${!writers[@]}"; do
   writer="${writers[i]}"
   code=0
   wait "${workers[i]}" || code=$?
@@ -180,9 +222,29 @@ for i in 0 1 2; do
     *) cat "$T/$writer recovery" >&2; fail "stale-claim contender exited $code" ;;
   esac
 done
-[ "$successes:$conflicts" = 1:2 ] || fail "stale-claim recovery had $successes winners and $conflicts conflicts"
-[ ! -d "$race_claim" ] || fail "recovered claim remained"
+[ "$successes:$conflicts" = 1:1 ] || fail "stale-claim recovery had $successes winners and $conflicts conflicts"
+[ -f "$CAS_GATE" ] || fail "delayed recoverer did not leave the replacement claim intact"
+[ -z "$(ls -A "$race_claim_root")" ] || fail "recovered claim remained"
 cmp -s "$RACE_MEM/handoff.md" <(printf '## State\n- Rev: 3\n- Branch: %s\n- Done: %s contents\n' "$winner" "$winner") || fail "wrong recovered winner"
+
+touch "$race_claim_root/rev-4"
+mkdir "$race_claim_root/rev-5"
+for base in 3 4; do
+  (cd "$RACE" && SPM_CAS_DIR="$race_claim_base" bash "$RACE_MEM/commit-handoff.sh" --base-rev "$base" --file "$T/left" >/dev/null)
+  expect "- Rev: $((base + 1))" "$RACE_MEM/handoff.md"
+  [ ! -e "$race_claim_root/rev-$((base + 1))" ] || fail "empty claim remained after recovery"
+done
+[ -z "$(ls -A "$race_claim_root")" ] || fail "recovery files remained"
+
+# Force the initialized-directory fallback and overlap two publishers.
+for cmd in ln link; do
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$SHIMS/$cmd"
+  chmod +x "$SHIMS/$cmd"
+done
+for writer in left right; do cp "$T/$writer" "$T/$writer snapshot"; done
+race 5 draft
+[ -z "$(ls -A "$race_claim_root")" ] || fail "fallback claim files remained"
+rm -- "$SHIMS/ln" "$SHIMS/link"
 
 # Compare exact codepoint counts when every payload character consumes three UTF-8 bytes.
 for n in 200 466 550; do
@@ -209,10 +271,41 @@ done
 rm "$MEM/.handoff.md.tmp.recovery"
 
 CLOUD="$T/Cloud folder"
-mkdir "$CLOUD"
+mkdir -p "$CLOUD/tmp"
 (cd "$MAIN" && bash "$SYNC" link "$CLOUD" >/dev/null)
-reject_secret "$A" "$MASTER" 8 '++password=synthetic-example-only'
+CLOUD_ALIAS="$T/Cloud alias"
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) MSYS2_ARG_CONV_EXCL='*' cmd /c mklink /J "$(cygpath -aw "$CLOUD_ALIAS")" "$(cygpath -aw "$CLOUD")" >/dev/null ;;
+  *) ln -s "$CLOUD" "$CLOUD_ALIAS" ;;
+esac
+export REAL_MKTEMP="$(command -v mktemp)" MKTEMP_LOG="$T/mktemp log"
+cat > "$SHIMS/mktemp" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$MKTEMP_LOG"
+exec "$REAL_MKTEMP" "$@"
+SH
+chmod +x "$SHIMS/mktemp"
+PATH="$SHIMS:$PATH" TMPDIR="$CLOUD/tmp" reject_secret "$A" "$MASTER" 8 '++password=synthetic-example-only'
 reject_legacy_secret "$MASTER"
+printf '## State\n- Done: cloud save\n' > "$T/cloud draft"
+(cd "$A" && PATH="$SHIMS:$PATH" TMPDIR="$CLOUD_ALIAS/tmp" \
+  bash "$MEM/commit-handoff.sh" --base-rev 8 --file "$T/cloud draft" >"$T/save output")
+expect 'Saved in the synced folder' "$T/save output"
+expect 'cloud save' "$CLOUD/local/Local_project/handoff.md"
+if grep -qF -e "$CLOUD/tmp/" -e "$CLOUD_ALIAS/tmp/" "$MKTEMP_LOG" || [ -n "$(ls -A "$CLOUD/tmp")" ]; then
+  fail "temporary files entered the cloud store's tmp directory"
+fi
+: > "$MKTEMP_LOG"
+for claim_base in "$CLOUD/tmp" "$CLOUD_ALIAS/new/nested/cas"; do
+  code=0
+  (cd "$A" && PATH="$SHIMS:$PATH" SPM_CAS_DIR="$claim_base" \
+    bash "$MEM/commit-handoff.sh" --base-rev 9 --file "$T/cloud draft" >"$T/save output" 2>&1) || code=$?
+  [ "$code" = 1 ] && [ ! -s "$MKTEMP_LOG" ] || fail "unsafe claim base was used: $claim_base"
+  expect 'SPM_CAS_DIR) outside the memory store' "$T/save output"
+done
+[ ! -e "$CLOUD/new" ] || fail "unsafe claim path was created through an alias"
+expect '- Rev: 9' "$MASTER"
+rm -- "$CLOUD_ALIAS"
 
 # Git store using a local bare repository for all fetches and pushes.
 BARE="$T/Bare memory.git"; STORE="$T/Memory clone A"; STORE_B="$T/Memory clone B"
@@ -223,7 +316,11 @@ repo "$GA"
 git -C "$GA" remote add origin https://github.com/org/git-project.git
 (cd "$GA" && bash "$HERE/install.sh" >/dev/null && bash "$SYNC" link "$STORE" >/dev/null)
 GM="$GA/.project-memory"; GM_B="$GB/.project-memory"
-reject_secret "$GA" "$GM/handoff.md" 0 'token: synthetic-example-only'
+mkdir "$STORE/tmp"
+PATH="$SHIMS:$PATH" TMPDIR="$STORE/tmp" reject_secret "$GA" "$GM/handoff.md" 0 'token: synthetic-example-only'
+if grep -qF "$STORE/tmp/" "$MKTEMP_LOG" || [ -n "$(ls -A "$STORE/tmp")" ]; then
+  fail "temporary files entered the private Git store"
+fi
 [ -z "$(git -C "$STORE" status --porcelain)" ] || fail "secret altered the store"
 
 save() {
@@ -263,6 +360,33 @@ read -r code elapsed < "$TIMEOUT_LOG"
 expect '## INDEX.md' "$T/status output"
 expect '## handoff.md' "$T/status output"
 expect 'pending commit' "$T/status output"
+
+NO_TIMEOUT="$T/Commands without timeout"
+mkdir "$NO_TIMEOUT"
+for cmd in awk bash cat cygpath dirname git grep sleep tr uname wc; do
+  command_path="$(command -v "$cmd")" || continue
+  printf '#!/bin/bash\nexec "%s" "$@"\n' "$command_path" > "$NO_TIMEOUT/$cmd"
+  chmod +x "$NO_TIMEOUT/$cmd"
+done
+started=$SECONDS
+PATH="$NO_TIMEOUT" SSH_LOG="$T/no timeout ssh log" GIT_SSH_VARIANT=ssh GIT_SSH_COMMAND="'$T/stalled-ssh'" status "$GA"
+[ ! -e "$T/no timeout ssh log" ] || fail "status contacted SSH without a timeout"
+[ "$((SECONDS - started))" -lt 25 ] || fail "status took $((SECONDS - started)) seconds without a timeout"
+expect '> Memory auto-sync skipped (no timeout command available). Showing local memory.' "$T/status output"
+memory_output="$(printf '## INDEX.md\n'; cat "$GM/INDEX.md"; printf '\n## handoff.md\n'; cat "$GM/handoff.md")"
+[[ "$(cat "$T/status output")" == *"$memory_output"* ]] || fail "status did not print complete local memory"
+cat > "$NO_TIMEOUT/gtimeout" <<'SH'
+#!/bin/bash
+printf '%s\n' "$*" > "$TIMEOUT_LOG"
+exit 124
+SH
+chmod +x "$NO_TIMEOUT/gtimeout"
+PATH="$NO_TIMEOUT" SSH_LOG="$T/gtimeout ssh log" TIMEOUT_LOG="$T/gtimeout log" \
+  GIT_SSH_VARIANT=ssh GIT_SSH_COMMAND="'$T/stalled-ssh'" SPM_NET_TIMEOUT=1 status "$GA"
+expect '-k 1 1 git' "$T/gtimeout log"
+expect 'fetch --quiet' "$T/gtimeout log"
+[ ! -e "$T/gtimeout ssh log" ] || fail "status bypassed gtimeout"
+
 git -C "$STORE" remote set-url origin "$T/Missing origin.git"
 status "$GA"
 expect '> 1 pending commit(s) not pushed (offline/conflict); run memory-sync.sh sync.' "$T/status output"

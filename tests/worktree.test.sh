@@ -118,6 +118,7 @@ repo "$GH"
 git -C "$GH" worktree add -qb branch "$GH_LINK"
 (cd "$GH_LINK" && bash "$HERE/install.sh" >/dev/null)
 [ -f "$GH/.project-memory/handoff.md" ] && [ ! -e "$GH_LINK/.project-memory" ] || fail "linked init created wrong memory"
+[ ! -e "$GH/.git/hooks/commit-msg" ] || fail "plain install added unused dispatchers"
 for origin in 'https://github.com/org/app.git' 'git@github.com:org/app.git' 'ssh://git@github.com/org/app.git'; do
   git -C "$GH" config remote.origin.url "$origin"
   for root in "$GH" "$GH_LINK"; do
@@ -145,41 +146,68 @@ repo "$CUSTOM"
   printf 'team AGENTS\n' > AGENTS.md
   printf 'team rule\n' > .agents/rules/shared-memory.md
   printf 'team Claude instructions\n' > CLAUDE.md
-  make_hook 'custom hooks/pre-commit'
+  cat > 'custom hooks/pre-commit' <<'HOOK'
+#!/usr/bin/env bash
+printf 'tracked pre-commit %s\n' "$*" >> "$TRACKED_LOG"
+exit "${TRACKED_EXIT:-0}"
+HOOK
+  chmod +x 'custom hooks/pre-commit'
+  export TRACKED_LOG="$T/tracked ran"
   make_hook 'custom hooks/post-checkout'
   make_hook 'custom hooks/commit-msg'
+  for hook in pre-commit post-checkout commit-msg; do cp "custom hooks/$hook" "$T/custom $hook"; done
   git add AGENTS.md .agents/rules/shared-memory.md CLAUDE.md 'custom hooks/pre-commit'
   git commit -qm custom
   git config core.hooksPath 'custom hooks'
   bash "$HERE/install.sh" >"$T/install output" 2>"$T/install errors"
-  expect "Tracked hooks" "$T/install errors"
+  expect 'Chain the ShareProjectMem hook manually' "$T/install errors"
+  expect 'custom hooks/pre-commit left in place' "$T/install errors"
+  [ "$(grep -cF 'custom hooks/pre-commit left in place' "$T/install errors")" = 1 ] || fail "manual guidance repeated"
   expect "Tracked CLAUDE.md" "$T/install errors"
   [ "$(git config spm.chainedHooksPath)" = 'custom hooks' ] || fail "custom path lost"
   [ "$(cd "$(git config core.hooksPath)" && pwd -P)" = "$CUSTOM/.git/hooks" ] || fail "missing common dispatcher"
-  for hook in post-checkout commit-msg; do
+  for hook in pre-commit post-checkout commit-msg; do
     [ ! -e "custom hooks/$hook.pre-spm" ] || fail "rewrote original $hook"
-    cmp -s "custom hooks/$hook" 'custom hooks/pre-commit' || fail "original $hook changed"
+    cmp -s "custom hooks/$hook" "$T/custom $hook" || fail "original $hook changed"
   done
   CUSTOM_WT="$T/New custom worktree"
   git worktree add -qb custom-wt "$CUSTOM_WT"
   grep -Eq '^[0-9a-f]+ [0-9a-f]+ 1$' "$ORIGINAL_LOG" || fail "custom checkout did not chain original"
   expect 'AUTO-MEMORY' "$CUSTOM_WT/.claude/rules/shared-memory.md"
+  make_hook 'custom hooks/prepare-commit-msg'
+  code=0
+  ORIGINAL_EXIT=42 git -C "$CUSTOM_WT" hook run prepare-commit-msg -- 'late chained hook' || code=$?
+  [ "$code" = 42 ] || fail "late chained hook returned $code"
+  expect 'late chained hook' "$ORIGINAL_LOG"
+  rm -- 'custom hooks/prepare-commit-msg'
   (
     cd "$CUSTOM_WT"
     bash "$HERE/install.sh" >"$T/install output" 2>"$T/install errors"
     [ ! -s "$T/install errors" ] || fail "manual guidance repeated from linked install"
     [ -z "$(git status --porcelain)" ] || fail "custom linked checkout is dirty"
     code=0
-    ORIGINAL_EXIT=42 "$CUSTOM/.git/hooks/pre-commit" 'linked pre-commit' || code=$?
+    TRACKED_EXIT=42 "$CUSTOM/.git/hooks/pre-commit" 'linked pre-commit' || code=$?
     [ "$code" = 42 ] || fail "custom linked pre-commit exited $code"
-    expect 'linked pre-commit' "$ORIGINAL_LOG"
+    expect 'tracked pre-commit linked pre-commit' "$TRACKED_LOG"
     git commit -q --allow-empty -m relative-chains
     expect 'COMMIT_EDITMSG' "$ORIGINAL_LOG"
     mkdir .project-memory
     printf 'blocked\n' > .project-memory/forced.txt
     git add -f .project-memory/forced.txt
-    if git commit -qm forbidden >"$T/hook log" 2>&1; then fail "relative dispatcher allowed memory"; fi
+    "$CUSTOM/.git/hooks/pre-commit" 'staged memory is for the manual hook' || fail "SPM ran after the tracked hook"
+    expect 'tracked pre-commit staged memory is for the manual hook' "$TRACKED_LOG"
+    git reset -q HEAD -- .project-memory
+    git checkout -qb custom-deleted
+    git rm -q 'custom hooks/pre-commit'
+    git -c core.hooksPath="$T/no hooks" commit -qm 'delete tracked hook'
+    [ -x "$CUSTOM/custom hooks/pre-commit" ] && [ ! -e 'custom hooks/pre-commit' ] || fail "missing deleted-hook setup"
+    : > "$TRACKED_LOG"
+    TRACKED_EXIT=42 git commit -q --allow-empty -m 'no main fallback'
+    [ ! -s "$TRACKED_LOG" ] || fail "ran the deleted tracked hook from main"
+    git add -f .project-memory/forced.txt
+    if TRACKED_EXIT=42 git commit -qm forbidden >"$T/hook log" 2>&1; then fail "relative dispatcher allowed memory"; fi
     expect 'Project memory must not be committed' "$T/hook log"
+    [ ! -s "$TRACKED_LOG" ] || fail "ran the deleted tracked hook before checking staged memory"
     git reset -q HEAD -- .project-memory
   )
   [ -z "$(git status --porcelain)" ] || fail "custom test worktree is dirty"
@@ -189,7 +217,6 @@ repo "$CUSTOM"
 GLOBAL="$T/Global hooks"; OTHER="$T/Other global hooks"; GLOBAL_REPO="$T/Global hooks repo"
 mkdir "$GLOBAL" "$OTHER"
 make_hook "$GLOBAL/pre-commit"
-make_hook "$GLOBAL/commit-msg"
 make_hook "$OTHER/post-checkout"
 repo "$GLOBAL_REPO"
 git -C "$T" config --global core.hooksPath "$(display_path "$GLOBAL")"
@@ -198,6 +225,22 @@ git -C "$T" config --global core.hooksPath "$(display_path "$GLOBAL")"
   git config --local core.hooksPath .githooks
   bash "$HERE/install.sh" >/dev/null
   [ "$(cd "$(git config --local --get core.hooksPath)" && pwd -P)" = "$GLOBAL_REPO/.git/hooks" ] || fail "global migration did not select common hooks"
+  [ ! -e "$GLOBAL/commit-msg" ] || fail "commit-msg existed before the late-hook test"
+  cat > "$GLOBAL/commit-msg" <<'HOOK'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$ORIGINAL_LOG"
+exit 42
+HOOK
+  chmod +x "$GLOBAL/commit-msg"
+  before="$(git rev-parse HEAD)"
+  if git commit -q --allow-empty -m late-hook; then fail "late global commit-msg did not block the commit"; fi
+  [ "$(git rev-parse HEAD)" = "$before" ] || fail "late global commit-msg allowed a new commit"
+  expect 'COMMIT_EDITMSG' "$ORIGINAL_LOG"
+  code=0
+  git hook run commit-msg -- 'late global commit-msg' || code=$?
+  [ "$code" = 42 ] || fail "late global commit-msg returned $code"
+  expect 'late global commit-msg' "$ORIGINAL_LOG"
+  make_hook "$GLOBAL/commit-msg"
   export ORIGINAL_EXIT=42
   if git commit -q --allow-empty -m blocked; then fail "global pre-commit exit was ignored"; fi
   code=0

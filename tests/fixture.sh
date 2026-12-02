@@ -6,7 +6,7 @@ cleanup() {
   # Remove junctions separately on Windows, keeping store data out of traversal.
   case "$T" in
     "$temp_root"/spm\ test.*)
-      for dir in "$T"/*/.project-memory; do
+      for dir in "$T"/*/.project-memory "$T"/*; do
         if [ -L "$dir" ]; then rm -- "$dir"; fi
       done
       rm -rf -- "$T" ;;
@@ -15,7 +15,7 @@ cleanup() {
 trap cleanup EXIT
 export GIT_CONFIG_GLOBAL="$T/git config" GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-export SPM_CONFIG_DIR="$T/SPM config" CLAUDE_CONFIG_DIR="$T/Claude config"
+export SPM_CONFIG_DIR="$T/SPM config" CLAUDE_CONFIG_DIR="$T/Claude config" SPM_CAS_DIR="$T/CAS"
 export GIT_TERMINAL_PROMPT=0 ORIGINAL_LOG="$T/original ran"
 unset SPM_CALLER_ROOT MEM_AUTOSYNC MEM_AUTOPUSH ORIGINAL_EXIT
 git -C "$T" config --global init.defaultBranch main

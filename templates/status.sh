@@ -26,11 +26,7 @@ SYNC_NOTE=""
 # cloud-drive folder: no network access at all.
 g() { git -C "$MEMREAL" "$@"; }
 run_net() {
-  if command -v timeout >/dev/null 2>&1; then
-    timeout -k 1 "${SPM_NET_TIMEOUT:-8}" git -C "$MEMREAL" "$@"
-  else
-    g "$@"
-  fi
+  "$net_timeout" -k 1 "${SPM_NET_TIMEOUT:-8}" git -C "$MEMREAL" "$@"
 }
 path_key() {
   case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
@@ -40,11 +36,16 @@ display_path() {
 }
 MEMREAL="$(cd "$MEM" && pwd -P)"
 PROJREAL="$(cd "$MEM/.." && pwd -P)"
-# git fetch is read-only and always safe. Anything that MUTATES the tree is guarded.
-if [ "$(path_key "$MEMREAL")" != "$(path_key "$PROJREAL/.project-memory")" ] \
-   && memtop="$(g rev-parse --show-toplevel 2>/dev/null)" \
-   && [ "$(path_key "$(cd -- "$memtop" && pwd -P)")" != "$(path_key "$PROJREAL")" ] \
-   && g rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+sync_memory() {
+  local net_timeout fetch_ok behind ahead dirty
+  if command -v timeout >/dev/null 2>&1; then
+    net_timeout=timeout
+  elif command -v gtimeout >/dev/null 2>&1; then
+    net_timeout=gtimeout
+  else
+    SYNC_NOTE="> Memory auto-sync skipped (no timeout command available). Showing local memory."
+    return
+  fi
   fetch_ok=1
   run_net -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 fetch --quiet 2>/dev/null || fetch_ok=0
   behind=$(g rev-list --count 'HEAD..@{u}' 2>/dev/null || echo 0)
@@ -73,6 +74,13 @@ if [ "$(path_key "$MEMREAL")" != "$(path_key "$PROJREAL/.project-memory")" ] \
       fi
     fi
   fi
+}
+
+if [ "$(path_key "$MEMREAL")" != "$(path_key "$PROJREAL/.project-memory")" ] \
+   && memtop="$(g rev-parse --show-toplevel 2>/dev/null)" \
+   && [ "$(path_key "$(cd -- "$memtop" && pwd -P)")" != "$(path_key "$PROJREAL")" ] \
+   && g rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
+  sync_memory
 fi
 
 echo "# Shared project memory (tier 1)"
