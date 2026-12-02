@@ -32,8 +32,7 @@ function findGitBash() {
 
 const run = (cwd, stdio) => {
   const bash = process.platform === "win32" ? findGitBash() : "bash";
-  const args = process.platform === "win32" ? ["-l", script] : [script];
-  return spawnSync(bash, args, { cwd, env: process.env, stdio, encoding: "utf8", windowsHide: true });
+  return spawnSync(bash, [script], { cwd, env: process.env, stdio, encoding: "utf8", windowsHide: true });
 };
 
 // Antigravity: hooks run in the plugin folder with the session as JSON on stdin, and must answer

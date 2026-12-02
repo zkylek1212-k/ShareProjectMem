@@ -143,27 +143,28 @@ Antigravity 會執行根目錄的 `hooks.json`（SessionStart → `node scripts/
 AGENTS.md                          # Codex entry（含 AUTO-MEMORY 區塊）           — 僅本機
 .agents/rules/shared-memory.md     # Antigravity entry（同上）                    — 僅本機
 CLAUDE.md                          # 附加區塊（只有指示、沒有記憶內容；不覆蓋既有內容）
-.githooks/pre-commit               # 有人強制 add 記憶時擋下
-.gitattributes                     # 強制 hook 為 LF
+<git-common-dir>/hooks/pre-commit  # 有人強制 add 記憶時擋下
+<git-common-dir>/hooks/post-checkout # 更新 linked worktree 的入口檔
 ```
 
-`.project-memory/`、`AGENTS.md`、`.agents/rules/shared-memory.md` 會寫進 `.git/info/exclude`
-（只影響這個 clone，不產生 commit）。可以進專案 repo 的只有 `CLAUDE.md`、`.githooks/`、`.gitattributes`，要不要提交由你決定。
+`.project-memory/` 和三套工具的入口檔會寫進共同 Git 目錄的 `info/exclude`。預設 hooks 安裝在共同 Git 目錄中。
+已追蹤的 hook 由使用者自行串接。原有的未追蹤 `.githooks` 設定會遷移，舊檔案會保留。
 
 ---
 
 ## 每天怎麼用
 
 **開工** — 三個 agent 都直接下任務即可，記憶已在 context 裡。
-想要含未提交狀態的最即時版本，任何 agent 都可跑 `bash .project-memory/status.sh`。
+想看即時版本，可以在主 worktree 執行 `bash .project-memory/status.sh`。Linked worktree 使用入口檔中的絕對路徑，讀取同一份記憶。
 
 **收工** — Claude Code 用 `/handoff`；其他 agent 依 `AGENTS.md` 的完成程序。
-Agent 會改寫 handoff（`State`、`Verified`、`Not verified`、`Next`、`Risks / do not` 五段，最多
-8000 bytes），再用 `commit-handoff.sh` 存放。不符更新門檻（唯讀提問、瑣碎解釋、無變更 review）時
+Agent 會另寫草稿（`State`、`Verified`、`Not verified`、`Next`、`Risks / do not` 五段，建議最多 500 個字元），
+再用主 worktree 記憶目錄內的 `commit-handoff.sh --base-rev <N> --file <draft>` 存放。`N` 是讀到的 `Rev`，缺省為 `0`。
+遇到衝突時，保留草稿，核對最新 handoff 後再用新版本號重試。不符更新門檻（唯讀提問、瑣碎解釋、無變更 review）時
 **完全不寫檔** —— 省下無謂的 churn。
 
 **換電腦** — clone 專案後執行 `/memory-sync link`（或 `bash <plugin>/scripts/memory-sync.sh link`）：它會把 `.project-memory/` 連到共用的那份並重產 entry 檔。
-若專案有提交 `.githooks/`，每個 clone 再跑一次 `git config core.hooksPath .githooks`。
+現有 clone 可以重跑安裝或連結命令來更新腳本與 hooks。
 
 ---
 

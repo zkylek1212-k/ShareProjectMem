@@ -152,14 +152,16 @@ which injects `status.sh` output) and offers the `handoff` and `shared-project-m
 └── archive/
 AGENTS.md                          # Codex entry (carries the AUTO-MEMORY block)       — local only
 .agents/rules/shared-memory.md     # Antigravity entry (same)                           — local only
+.claude/rules/shared-memory.md     # Claude Code entry when the plugin is absent      — local only
 CLAUDE.md                          # appended block (instructions only), never overwrites your content
-.githooks/pre-commit               # rejects memory if someone force-adds it
-.gitattributes                     # keeps hooks LF
+<git-common-dir>/hooks/pre-commit  # rejects force-added memory
+<git-common-dir>/hooks/post-checkout # refreshes linked-worktree entries on branch checkout
 ```
 
-`.project-memory/`, `AGENTS.md` and `.agents/rules/shared-memory.md` go into `.git/info/exclude`
-(this clone only — nothing is committed). Only `CLAUDE.md`, `.githooks/` and `.gitattributes` may be
-committed, if you want them in the project.
+The common Git directory's `info/exclude` lists `.project-memory/` and the generated entries.
+The installer leaves tracked entries and hooks in place. Git uses the common hooks by default.
+Existing custom hooks are chained where possible, and tracked hooks get manual chaining guidance.
+The installer migrates an untracked legacy `.githooks` setting and leaves the old files in place.
 
 ---
 
@@ -167,18 +169,28 @@ committed, if you want them in the project.
 
 **Starting** — just give any of the three agents a task. The memory is already in context.
 For the freshest copy including uncommitted work, any agent can run
-`bash .project-memory/status.sh`.
+`bash .project-memory/status.sh` in the main worktree. Linked worktrees use the absolute path in
+their generated startup entry and read the same memory. A branch notice appears when the handoff
+describes a different branch.
 
 **Finishing** — `/handoff` in Claude Code; the completion procedure in `AGENTS.md` elsewhere.
-The agent rewrites the handoff (sections `State`, `Verified`, `Not verified`, `Next`,
-`Risks / do not`, at most 8000 bytes) and saves it with `commit-handoff.sh`. When the work doesn't
-meet the update threshold (read-only questions, trivial explanations, no-change reviews) it writes
-**nothing** — that churn is a cost, not diligence.
+Record `Rev` from the handoff you read (use `0` if absent). If the update threshold is met, write a
+separate draft with `State`, `Verified`, `Not verified`, `Next`, and `Risks / do not`. Aim for at most
+500 UTF-8 characters and move finished-event detail to `archive/`. Save from the current worktree:
+
+```bash
+bash "$memory_root/commit-handoff.sh" --base-rev "$read_rev" --file "$draft"
+```
+
+Set `memory_root` to `.project-memory` in the main worktree, or the absolute main memory path in
+a linked worktree. `draft` can be relative to your current directory. The script updates `Rev` and
+`Branch`. A stale revision exits with code 2 and prints a diff. Keep your draft, reconcile it with
+the latest handoff, and retry using that revision.
 
 **On a new machine** — clone the project and run `/memory-sync link` (or
-`bash <plugin>/scripts/memory-sync.sh link`): it links `.project-memory/` to the shared copy and
-regenerates the entry files. If you committed
-`.githooks/`, also run `git config core.hooksPath .githooks` once per clone.
+`bash <plugin>/scripts/memory-sync.sh link`). It links the main worktree's `.project-memory/` to the
+shared copy, installs hooks, and regenerates entries in existing worktrees. Run the installer or
+`link` again on existing clones to refresh the scripts and hooks.
 
 ---
 
@@ -223,7 +235,8 @@ bash <plugin>/scripts/memory-sync.sh status
 | Private GitHub repository | a link into a clone of your private memory repo | commits there and pushes (`MEM_AUTOPUSH=0` skips the push) |
 
 - One store holds every project, one `<owner>/<repo>` sub-folder each (from the project's GitHub
-  origin, else `local/<folder>`). The link is a junction on Windows (no admin), a symlink elsewhere.
+  origin, else `local/<main-worktree-folder>`). The main worktree holds the only link, a junction
+  on Windows or a symlink elsewhere.
 - A public repository is refused (checked against the GitHub API without a login). A missing repo is
   created **private** with `gh` when it is installed; the clone lives in
   `~/.config/shared-project-memory/repos/`.
@@ -231,41 +244,41 @@ bash <plugin>/scripts/memory-sync.sh status
   copy already there. If both exist and differ, it stops until you pick `--prefer local` or
   `--prefer shared`; both sides are backed up under `<store>/.local-backups/` first.
 - A project that tracks `.project-memory/` itself is refused until you untrack it.
-- `status.sh` fast-forwards the private memory repository at startup when that is safe (clean tree,
-  no divergent commits; anything else is reported, never merged or reset). `MEM_AUTOSYNC=0` turns
-  that off.
+- `status.sh` fast-forwards clean behind-only memory and pushes clean ahead-only commits at
+  startup. It reports divergence and prints the full memory even if push fails. `MEM_AUTOSYNC=0`
+  disables both operations. `MEM_AUTOPUSH=0` disables push.
 - Stores made by the former Agent Workbench memory sync have the same layout and keep working.
 
 ---
 
 ## Verified behaviour
 
-Tested against throwaway repositories, passing on both Windows/Git Bash and Linux/Docker
-(Alpine + busybox):
+The tests use throwaway repositories and a local bare Git store:
 
-- scaffolding is idempotent — a second run skips everything, overwrites nothing
+- reinstalling preserves existing memory content and refreshes the scripts and Git hooks
 - after install, `git status` does not list `.project-memory/`, `AGENTS.md` or `.agents/` (`.git/info/exclude`)
 - `git add -f .project-memory/handoff.md` → **commit blocked** by `pre-commit`; a team's own `AGENTS.md` without the AUTO-MEMORY block → passes
 - `commit-handoff.sh` with memory sync off → saved locally, nothing committed; in a synced folder → saved; linked to a private repo → committed and pushed there, project repo untouched
 - `memory-sync.sh` (`bash tests/memory-sync.test.sh`): first machine moves its memory into a folder store, a second clone gets it with its entry files, differing memory is refused until `--prefer`, a git store pushes on link and on handoff and `sync` carries an edit across, a project that tracks its memory is refused
-- `api_key: <long value>` added to memory → **`commit-handoff.sh` refuses** to commit it to the memory repo
+- `api_key: <long value>` added to a draft → `commit-handoff.sh` rejects it before replacing the handoff
 - prose such as `Never store passwords, API keys` in memory → not flagged
 - the Claude hook path and running `status.sh` directly → **byte-identical output**
 - running the hook in a repo with no `.project-memory/` → **silent no-op, exit 0**
 - after install, the entry files **already** contain the AUTO-MEMORY block
-- saving a handoff → both entry files **regenerate** from it
+- `bash tests/worktree.test.sh` covers linked startup, checkout hooks, migration, and worktree removal
+- `bash tests/handoff-cas.test.sh` covers revision conflicts, Unicode length checks, draft validation,
+  and local Git-store sync
 
 ---
 
 ## Known limitations
 
-- **A hook cannot judge quality.** It catches a missing handoff, not a lazy one.
 - **Codex and Antigravity obedience is unverified on real runs.** Which files they *read* is
   confirmed — the strings `.agents/rules/*.md`, `AGENTS.md` and `GEMINI.md` appear in the shipped
   Antigravity binary — but whether they follow the instructions still needs a manual check.
-- **`handoff.md` conflicts** can still happen when two machines hand off at the same time
-  (private repo: the push is retried after a rebase, a real conflict is reported; cloud folder: the
-  cloud client keeps both copies).
+- Concurrent writes can race between the final local revision check and the atomic file rename.
+  Concurrent writes on different machines can also diverge. Git conflicts are reported after the
+  push and rebase attempt, and cloud clients can leave conflict copies that startup reports.
 - **Codex and Antigravity see a snapshot** taken at the last handoff or project open, not work in
   progress. Run `status.sh` for the live view.
 - **Antigravity's `.agents/rules/` path may move between versions.** Re-check with a grep after an

@@ -4,11 +4,7 @@
 set -e
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 SYNC="$HERE/scripts/memory-sync.sh"
-T="$(mktemp -d)"
-trap 'cd /; for l in "$T"/*/.project-memory; do [ -L "$l" ] && rm "$l"; done; rm -rf "$T"' EXIT
-export GIT_CONFIG_GLOBAL="$T/gitconfig" GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-git config --global init.defaultBranch main
-fail() { echo "FAIL: $*"; exit 1; }
+source "$HERE/tests/fixture.sh"
 clone() {  # $1 = dir: a project clone with origin github.com/me/app
   git init -q "$T/$1"; cd "$T/$1"
   git remote add origin https://github.com/me/app.git

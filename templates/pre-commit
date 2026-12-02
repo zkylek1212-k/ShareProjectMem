@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared project memory guard. Enable per clone with: git config core.hooksPath .githooks
+# Shared project memory guard. The installer enables it for the clone.
 #
 # Project memory (.project-memory/) and the entry files generated from it (AGENTS.md,
 # .agents/rules/shared-memory.md, .claude/rules/shared-memory.md) are local to each clone and
