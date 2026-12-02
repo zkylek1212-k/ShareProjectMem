@@ -101,7 +101,7 @@ Windows PowerShell：
 .\install.ps1
 ```
 
-兩條路徑跑的是同一支 `scripts/init-memory.sh`，結果完全相同，且**冪等 —— 不覆蓋任何既有檔案**。
+兩條路徑執行同一支 `scripts/init-memory.sh`。可重複執行以更新腳本與 hooks、重產入口區塊，並升級舊版預設指引。客製指引會保留。
 
 **前置條件**：git、bash（Windows 用 Git Bash）、目標資料夾已 `git init`。
 
@@ -142,13 +142,14 @@ Antigravity 會執行根目錄的 `hooks.json`（SessionStart → `node scripts/
 └── archive/
 AGENTS.md                          # Codex entry（含 AUTO-MEMORY 區塊）           — 僅本機
 .agents/rules/shared-memory.md     # Antigravity entry（同上）                    — 僅本機
-CLAUDE.md                          # 附加區塊（只有指示、沒有記憶內容；不覆蓋既有內容）
+.claude/rules/shared-memory.md     # 未安裝 Claude Code plugin 時的入口            — 僅本機
+CLAUDE.md                          # 本機附加指引，Git 已追蹤時由使用者手動加入
 <git-common-dir>/hooks/pre-commit  # 有人強制 add 記憶時擋下
 <git-common-dir>/hooks/post-checkout # 更新 linked worktree 的入口檔
 ```
 
 `.project-memory/` 和三套工具的入口檔會寫進共同 Git 目錄的 `info/exclude`。預設 hooks 安裝在共同 Git 目錄中。
-已追蹤的 hook 由使用者自行串接。原有的未追蹤 `.githooks` 設定會遷移，舊檔案會保留。
+自訂相對路徑與舊版 `.githooks` 由共同 Git 目錄的 hooks 串接，原檔保留。自訂絕對路徑內已追蹤的 hook 會提示使用者手動串接。
 
 ---
 
@@ -160,6 +161,7 @@ CLAUDE.md                          # 附加區塊（只有指示、沒有記憶�
 **收工** — Claude Code 用 `/handoff`；其他 agent 依 `AGENTS.md` 的完成程序。
 Agent 會另寫草稿（`State`、`Verified`、`Not verified`、`Next`、`Risks / do not` 五段，建議最多 500 個字元），
 再用主 worktree 記憶目錄內的 `commit-handoff.sh --base-rev <N> --file <draft>` 存放。`N` 是讀到的 `Rev`，缺省為 `0`。
+寫入記憶存放位置前，腳本會先掃描草稿新增的內容是否含有疑似密鑰、密碼或權杖。
 遇到衝突時，保留草稿，核對最新 handoff 後再用新版本號重試。不符更新門檻（唯讀提問、瑣碎解釋、無變更 review）時
 **完全不寫檔** —— 省下無謂的 churn。
 
@@ -210,7 +212,7 @@ bash <plugin>/scripts/memory-sync.sh status
 - 公開 repo 一律拒絕（不登入查 GitHub API）。repo 不存在且有裝 `gh` 時，會建立為**私人**；clone 放在 `~/.config/shared-project-memory/repos/`。
 - 第一台電腦：把 clone 的記憶搬進存放位置。其他電腦：連到已存在的那份。兩邊都有且內容不同時會停下，要你選 `--prefer local` 或 `--prefer shared`；兩邊都先備份到 `<存放位置>/.local-backups/`。
 - 專案 repo 自己追蹤 `.project-memory/` 時會拒絕，先取消追蹤。
-- `status.sh` 開局時在安全情況下 fast-forward 私人記憶 repo（工作樹乾淨且無分岔；其他情況只回報，永不 merge 或 reset）。`MEM_AUTOSYNC=0` 可關閉。
+- `status.sh` 開局時會 fast-forward 只落後遠端的私人記憶 repo，或補推只領先遠端的本機 commit。兩者都要求工作樹乾淨。分岔時只回報 `diverged`。`MEM_AUTOSYNC=0` 可關閉自動同步，`MEM_AUTOPUSH=0` 可單獨關閉自動補推。網路逾時後仍會顯示完整本機記憶。
 - 以前 Agent Workbench 記憶同步建立的存放位置格式相同，照常可用。
 
 ---
@@ -219,7 +221,7 @@ bash <plugin>/scripts/memory-sync.sh status
 
 以拋棄式 repo 實測，Windows／Git Bash 與 Linux／Docker（Alpine + busybox）皆通過：
 
-- scaffold 冪等（第二次執行全部 skip，不覆蓋）
+- 重跑安裝可刷新腳本與 hooks，升級舊版預設指引，並保留客製指引
 - 安裝後 `git status` 不會列出 `.project-memory/`、`AGENTS.md`、`.agents/`（`.git/info/exclude`）
 - `git add -f .project-memory/handoff.md` → **被 `pre-commit` 擋下**；團隊自己的 `AGENTS.md`（沒有 AUTO-MEMORY 區塊）→ 通過
 - `commit-handoff.sh`：記憶同步關閉 → 只存本機、不 commit；雲端資料夾 → 存好；私人 repo → 在那裡 commit 並 push，專案 repo 不動

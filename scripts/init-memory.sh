@@ -36,17 +36,22 @@ for f in status.sh sync-entry-files.sh commit-handoff.sh; do
   cmp -s "$T/$f" "$MEM/$f" || cp "$T/$f" "$MEM/$f"
   chmod +x "$MEM/$f"
 done
-copy_if_absent "$T/AGENTS.md"        "$MEM/entry/AGENTS.md"
-copy_if_absent "$T/shared-memory.md" "$MEM/entry/shared-memory.md"
-
-bash "$MEM/sync-entry-files.sh" --all-worktrees
+bash "$MEM/sync-entry-files.sh" --upgrade "$T"
 install_hooks
 
 # CLAUDE.md: append the memory block only if not already referenced
 if ! grep -q 'project-memory' CLAUDE.md 2>/dev/null; then
-  printf '\n' >> CLAUDE.md
-  cat "$T/CLAUDE.md" >> CLAUDE.md
-  echo "  updated:       CLAUDE.md"
+  if git ls-files --error-unmatch -- CLAUDE.md >/dev/null 2>&1 || git cat-file -e HEAD:CLAUDE.md 2>/dev/null; then
+    marker="$GIT_COMMON_DIR/spm-manual-claude-md"
+    if [ ! -e "$marker" ]; then
+      printf 'Tracked CLAUDE.md was left in place. Add the shared memory instructions from "%s/CLAUDE.md" manually.\n' "$T" >&2
+      touch "$marker"
+    fi
+  else
+    printf '\n' >> CLAUDE.md
+    cat "$T/CLAUDE.md" >> CLAUDE.md
+    echo "  updated:       CLAUDE.md"
+  fi
 else
   echo "  skip (exists): CLAUDE.md block"
 fi

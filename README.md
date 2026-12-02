@@ -109,7 +109,8 @@ Windows PowerShell:
 ```
 
 Both paths run the same `scripts/init-memory.sh`, produce identical results, and are
-**idempotent — no existing file is ever overwritten**.
+idempotent. Rerunning refreshes the scripts and hooks, regenerates startup entries, and updates
+stock legacy instructions. Customized instruction text is preserved.
 
 **Prerequisites**: git, bash (Git Bash on Windows), and a target folder that is already a git repo.
 
@@ -159,9 +160,9 @@ CLAUDE.md                          # appended block (instructions only), never o
 ```
 
 The common Git directory's `info/exclude` lists `.project-memory/` and the generated entries.
-The installer leaves tracked entries and hooks in place. Git uses the common hooks by default.
-Existing custom hooks are chained where possible, and tracked hooks get manual chaining guidance.
-The installer migrates an untracked legacy `.githooks` setting and leaves the old files in place.
+The installer leaves tracked entries and `CLAUDE.md` in place. Git uses the common hooks by default.
+Relative custom hook paths, including legacy `.githooks`, are chained through the common Git hooks.
+Tracked hooks in a custom absolute path get manual chaining guidance.
 
 ---
 
@@ -184,7 +185,8 @@ bash "$memory_root/commit-handoff.sh" --base-rev "$read_rev" --file "$draft"
 
 Set `memory_root` to `.project-memory` in the main worktree, or the absolute main memory path in
 a linked worktree. `draft` can be relative to your current directory. The script updates `Rev` and
-`Branch`. A stale revision exits with code 2 and prints a diff. Keep your draft, reconcile it with
+`Branch`. The script scans new draft lines for possible secrets before writing to the memory store.
+A stale revision exits with code 2 and prints a diff. Keep your draft, reconcile it with
 the latest handoff, and retry using that revision.
 
 **On a new machine** — clone the project and run `/memory-sync link` (or

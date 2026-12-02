@@ -15,6 +15,9 @@ if command -v cygpath >/dev/null 2>&1; then MEM_PATH="$(cygpath -am "$MEM")"; fi
 
 g() { git -C "$WORKTREE" "$@"; }
 tracked() { [[ $'\n'"$tracked_entries"$'\n' = *$'\n'"$1"$'\n'* ]]; }
+path_key() {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
+}
 strip_block() {
   awk '
     { sub(/\r$/, "") }
@@ -25,27 +28,64 @@ strip_block() {
   ' "$1"
 }
 
+warn_legacy() {
+  local marker="$common/spm-manual-draft-upgrade"
+  if [ ! -e "$marker" ] && grep -qE '8000 bytes|bash \.project-memory/commit-handoff\.sh "' "$1"; then
+    printf 'Older handoff instructions were kept in a customized or tracked file (%s). Update them to use --base-rev, --file and the 500-character limit.\n' "${2:-$1}" >&2
+    touch "$marker"
+  fi
+}
+
+upgrade_default() {
+  local file="$1" template="$2" expected digest
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  # Exact v1.4.0 template hashes, after CRLF normalization and removal of generated blocks.
+  case "$template" in
+    AGENTS.md) expected=1f23293c72e10d6974fe872107a6e6fdfd5562f9a65bc13eb8a335772f27ce99 ;;
+    shared-memory.md) expected=de36ac5ca07ab42770c6514b51634fa48ea8131b51f61e259a6fd120dc05cfbe ;;
+    memory/PROTOCOL.md) expected=1e484be3196fec673b6151e01409705d3d2742234e6b90c4f514d9078232fa9c ;;
+  esac
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest="$(sed $'s/\r$//' "$file" | sha256sum)"
+  else
+    digest="$(sed $'s/\r$//' "$file" | shasum -a 256)"
+  fi
+  if [ "${digest%% *}" = "$expected" ]; then
+    cp -- "$upgrade/$template" "$file"
+  else
+    warn_legacy "$file" "${3:-$file}"
+  fi
+}
+
 inject() {
   local f="$WORKTREE/$1" saved="$MEM/entry/${1##*/}"
-  tracked "$1" && return 0
+  if tracked "$1"; then
+    if [ -n "$upgrade" ] && [ -f "$f" ]; then warn_legacy "$f"; fi
+    return 0
+  fi
   [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 0
   [ -d "${f%/*}" ] || mkdir -p -- "${f%/*}"
   TEMP="$f.spmtmp.$$.$RANDOM"
   if [ -f "$f" ]; then
     strip_block "$f" > "$TEMP"
+    if [ "$1" = "$CLAUDE_ENTRY" ]; then
+      if [ "$(cat "$TEMP")" = "$OLD_CLAUDE_HEADER" ]; then printf '%s\n' "$CLAUDE_HEADER" > "$TEMP"; fi
+    elif [ -n "$upgrade" ]; then
+      upgrade_default "$TEMP" "${1##*/}" "$f"
+    fi
   elif [ "$1" != "$CLAUDE_ENTRY" ] && [ -f "$saved" ]; then
     strip_block "$saved" > "$TEMP"
   elif [ "$1" = "$CLAUDE_ENTRY" ]; then
     printf '%s\n' "$CLAUDE_HEADER" > "$TEMP"
+  elif [ -n "$upgrade" ]; then
+    cat "$upgrade/${1##*/}" > "$TEMP"
   else
     printf '# Shared project memory\n' > "$TEMP"
   fi
-  # Only the main entry contributes to the portable template; linked blocks contain local paths.
-  if [ "$1" != "$CLAUDE_ENTRY" ] && [ "$LINKED" = 0 ]; then
+  # Seed a missing portable template from the main entry and preserve existing custom bodies.
+  if [ "$1" != "$CLAUDE_ENTRY" ] && [ "$LINKED" = 0 ] && [ ! -e "$saved" ] && [ ! -L "$saved" ]; then
     mkdir -p "$MEM/entry"
-    if ! cmp -s "$TEMP" "$saved"; then
-      cp -- "$TEMP" "$saved"
-    fi
+    cp -- "$TEMP" "$saved"
   fi
   cat "$BLOCK" >> "$TEMP"
   mv -f -- "$TEMP" "$f"
@@ -70,7 +110,7 @@ refresh() {
   local WORKTREE LINKED=0 path=.project-memory branch handoff_branch header tracked_entries
   local entries=(AGENTS.md .agents/rules/shared-memory.md "$CLAUDE_ENTRY")
   WORKTREE="$(cd -- "$1" 2>/dev/null && pwd -P)" || return 0
-  if [ "$(printf '%s' "$WORKTREE" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$MAIN_ROOT" | tr '[:upper:]' '[:lower:]')" ]; then
+  if [ "$(path_key "$WORKTREE")" != "$(path_key "$MAIN_ROOT")" ]; then
     LINKED=1
     path="$MEM_PATH"
   fi
@@ -95,6 +135,14 @@ refresh() {
   tracked_entries="$(g ls-files -- "${entries[@]}" 2>/dev/null || true; g ls-tree -r --name-only HEAD -- "${entries[@]}" 2>/dev/null || true)"
   inject AGENTS.md
   inject .agents/rules/shared-memory.md
+  if [ -n "$upgrade" ] && [ "$LINKED" = 0 ]; then
+    for entry in AGENTS.md shared-memory.md; do
+      if [ ! -e "$MEM/entry/$entry" ] && [ ! -L "$MEM/entry/$entry" ]; then
+        mkdir -p -- "$MEM/entry"
+        cp -- "$upgrade/$entry" "$MEM/entry/$entry"
+      fi
+    done
+  fi
   if grep -qs '"shared-project-memory@' "$CLAUDE_PLUGINS"; then
     if [ -f "$WORKTREE/$CLAUDE_ENTRY" ] && ! tracked "$CLAUDE_ENTRY"; then
       header="$(strip_block "$WORKTREE/$CLAUDE_ENTRY")"
@@ -107,6 +155,7 @@ refresh() {
   fi
 }
 common="$(git -C "$MAIN_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+upgrade=""
 if [ -n "$common" ]; then
   case "$common" in /*|[A-Za-z]:/*) ;; *) common="$MAIN_ROOT/$common" ;; esac
   exclude="$common/info/exclude"
@@ -118,7 +167,13 @@ fi
 
 case "${1:-}" in
   --worktree) [ "$#" = 2 ] || exit 1; refresh "$2" ;;
-  --all-worktrees)
+  --upgrade|--all-worktrees)
+    if [ "$1" = --upgrade ]; then
+      [ "$#" = 2 ] && [ -n "$common" ] || exit 1
+      upgrade="$2"
+      upgrade_default "$MEM/PROTOCOL.md" memory/PROTOCOL.md
+      for f in AGENTS.md shared-memory.md; do upgrade_default "$MEM/entry/$f" "$f"; done
+    fi
     if [ -z "$common" ]; then refresh "$MAIN_ROOT"; exit; fi
     git -C "$MAIN_ROOT" worktree list --porcelain |
       while IFS= read -r line; do
@@ -130,5 +185,5 @@ case "${1:-}" in
       done
     ;;
   '') refresh "$(git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$MAIN_ROOT")" ;;
-  *) printf 'Usage: %s [--worktree <dir> | --all-worktrees]\n' "$0" >&2; exit 1 ;;
+  *) printf 'Usage: %s [--worktree <dir> | --all-worktrees | --upgrade <templates>]\n' "$0" >&2; exit 1 ;;
 esac

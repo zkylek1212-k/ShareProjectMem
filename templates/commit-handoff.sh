@@ -52,14 +52,55 @@ conflict() {
 has_secret() {
   grep -qiE '(api[_-]?key|secret|password|passwd|token)[[:space:]]*[:=][[:space:]]*[^[:space:]]{12,}|BEGIN ([A-Z0-9]+ )?PRIVATE KEY'
 }
+require_secret_free() {
+  local result=0
+  has_secret || result=$?
+  case "$result" in
+    0) die "$1" ;;
+    1) return 0 ;;
+    *) die "Could not scan the handoff for secrets." ;;
+  esac
+}
 added_lines() {
   awk '/^diff --git / { hunk=0 } /^@@ / { hunk=1 } hunk && /^\+/ {print substr($0, 2)}'
 }
 char_count() { LC_ALL=C tr -d '\200-\277' < "$1" | wc -c | tr -d '[:space:]'; }
 
-snapshot="$(mktemp)"
-temp="$MEM/.handoff.md.tmp.$$.$RANDOM"
-trap 'rm -f -- "$snapshot" "$temp"' EXIT
+path_key() {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
+}
+temp_root="$(cd -- "${TMPDIR:-/tmp}" && pwd -P)"
+runtime_root="$(cd -- "${XDG_RUNTIME_DIR:-$temp_root}" && pwd -P)"
+for dir in "$temp_root" "$runtime_root"; do
+  case "$(path_key "$dir")/" in "$(path_key "$MEMREAL")/"*) die "Use a local temporary directory outside the memory store." ;; esac
+done
+snapshot="" candidate="" stage="" claim="" owned_claim="" recovery=""
+release_claim() {
+  if [ -n "$owned_claim" ]; then
+    rm -f -- "$owned_claim/pid"
+    rmdir -- "$owned_claim"
+    owned_claim=""
+  fi
+}
+release_recovery() {
+  if [ -n "$recovery" ]; then
+    if [ -d "$recovery/dead" ]; then
+      rm -f -- "$recovery/dead/pid"
+      rmdir -- "$recovery/dead"
+    fi
+    rmdir -- "$recovery"
+    recovery=""
+  fi
+}
+cleanup() {
+  rm -f -- "$snapshot" "$candidate" "$stage"
+  release_claim
+  release_recovery
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+snapshot="$(mktemp "$temp_root/spm-handoff.XXXXXX")"
+candidate="$(mktemp "$temp_root/spm-candidate.XXXXXX")"
 cp -- "$MASTER" "$snapshot"
 current="$(rev "$snapshot")"
 base="$(decimal "${base:-$current}")"
@@ -89,26 +130,77 @@ SPM_HANDOFF_BRANCH="$branch" awk -v next_rev="$next" '
   in_state && /^- Branch:/ && length(ENVIRON["SPM_HANDOFF_BRANCH"]) {next}
   {print}
   END {if (!seen) {print ""; state()}}
-' "${draft:-$snapshot}" > "$temp"
+' "${draft:-$snapshot}" > "$candidate"
 
-changes="$(diff -au -- "$snapshot" "$temp")" || [ "$?" = 1 ] || die "Could not compare the handoff draft."
-if added_lines <<< "$changes" | has_secret; then
-  die "Possible secret in the new memory content. Remove it, then run this again."
+if [ -z "$draft" ]; then
+  require_secret_free "Possible secret in handoff.md. A direct write already occurred before this script ran. Save, entry refresh and push stopped. Remove the secret and use --file." < "$candidate"
+else
+  changes="$(diff -au -- "$snapshot" "$candidate")" || [ "$?" = 1 ] || die "Could not compare the handoff draft."
+  additions="$(added_lines <<< "$changes")"
+  require_secret_free "Possible secret in the new memory content. Remove it, then run this again." <<< "$additions"
 fi
 
-# shortcut: the revision check and rename are separate, use a store-side lock or CAS for stronger concurrency.
-current="$(rev "$MASTER")"
-[ "$base" = "$current" ] || conflict "$current"
-mv -f -- "$temp" "$MASTER"
-size="$(char_count "$MASTER")"
+check_base() {
+  current="$(rev "$MASTER")"
+  [ "$base" = "$current" ] || conflict "$current"
+}
+wait_for_claim() {
+  local deadline=$((SECONDS + 2))
+  while [ "$SECONDS" -lt "$deadline" ] && [ -d "$claim" ]; do
+    check_base
+    sleep 0.05
+  done
+  check_base
+}
+# shortcut: claims are local to this runtime directory, use store-side CAS for cross-machine writers.
+if command -v sha256sum >/dev/null 2>&1; then
+  digest="$(path_key "$MEMREAL" | sha256sum)"
+else
+  digest="$(path_key "$MEMREAL" | shasum -a 256)"
+fi
+claim_root="$runtime_root/spm-cas-${digest%% *}"
+(umask 077; mkdir -p -- "$claim_root")
+claim="$claim_root/rev-$next"
+if ! mkdir -- "$claim" 2>/dev/null; then
+  initial_owner="$(cat -- "$claim/pid" 2>/dev/null || true)"
+  wait_for_claim
+  owner="$(cat -- "$claim/pid" 2>/dev/null || true)"
+  read -r pid token <<< "$owner"
+  if [[ "$pid" =~ ^[1-9][0-9]*$ && "$token" =~ ^[a-zA-Z0-9]*$ ]] && ! kill -0 "$pid" 2>/dev/null; then
+    # Serialize recovery for this particular owner and recheck after winning it.
+    guard="$claim_root/reap-$next-$pid-$token"
+    if mkdir -- "$guard" 2>/dev/null; then
+      recovery="$guard"
+      if [ "$(cat -- "$claim/pid" 2>/dev/null)" = "$owner" ]; then
+        mv -- "$claim" "$recovery/dead"
+      fi
+      release_recovery
+    fi
+  fi
+  if ! mkdir -- "$claim" 2>/dev/null; then
+    if [ -n "${guard:-}" ] || [ -z "$owner" ] || [ "$owner" != "$initial_owner" ]; then
+      # Another contender may be installing the recovered revision.
+      wait_for_claim
+    fi
+    check_base
+    die "Handoff revision $next is still being claimed. Keep your draft and retry."
+  fi
+fi
+owned_claim="$claim"
+printf '%s %s\n' "$$" "${candidate##*.}" > "$owned_claim/pid"
+check_base
+stage="$(mktemp "$MEM/.handoff.md.tmp.XXXXXX")"
+cat -- "$candidate" > "$stage"
+mv -f -- "$stage" "$MASTER"
+release_claim
+size="$(char_count "$candidate")"
 if [ "$size" -gt 500 ]; then
   printf 'Warning: handoff.md is %s chars (recommended limit 500) - consider tightening it and moving detail to archive/.\n' "$size"
 fi
 [ ! -f "$MEM/sync-entry-files.sh" ] || bash "$MEM/sync-entry-files.sh" --all-worktrees >/dev/null
 
-lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
-case "$(lower "$MEMREAL")" in
-  "$(lower "$PROJREAL/.project-memory")")
+case "$(path_key "$MEMREAL")" in
+  "$(path_key "$PROJREAL/.project-memory")")
     echo "Not linked: the handoff is saved on this machine only. To share it between computers, run the plugin's memory-sync.sh link."
     exit 0 ;;
 esac
@@ -123,7 +215,7 @@ while [ -n "$d" ] && [ "$d" != "/" ] && [ "$d" != "$(dirname "$d")" ]; do
 done
 
 MEMTOP="$(git -C "$MEMREAL" rev-parse --show-toplevel 2>/dev/null || true)"
-if [ -z "$MEMTOP" ] || [ "$(lower "$(cd -- "$MEMTOP" && pwd -P)")" = "$(lower "$PROJREAL")" ]; then
+if [ -z "$MEMTOP" ] || [ "$(path_key "$(cd -- "$MEMTOP" && pwd -P)")" = "$(path_key "$PROJREAL")" ]; then
   die "The memory folder is linked but is neither a synced folder nor a git repository. Check it with memory-sync.sh status."
 fi
 TOPREAL="$(cd -- "$MEMTOP" && pwd -P)"
@@ -152,7 +244,7 @@ if g push --quiet 2>/dev/null; then
   echo "Pushed."
   exit 0
 fi
-if g pull --rebase --quiet 2>/dev/null; then
+if g pull --rebase --autostash --quiet 2>/dev/null; then
   [ ! -f "$MEM/sync-entry-files.sh" ] || bash "$MEM/sync-entry-files.sh" --all-worktrees >/dev/null
   if g push --quiet 2>/dev/null; then
     echo "Pushed (after rebasing onto the other machine's memory)."

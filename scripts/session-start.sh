@@ -5,7 +5,10 @@
 # Codex, Antigravity and humans run the exact same thing - one definition of "startup memory",
 # versioned with the project rather than with this plugin.
 
-[ -f ".project-memory/status.sh" ] && exec bash ".project-memory/status.sh"
+if ! git rev-parse --git-dir >/dev/null 2>&1; then
+  [ ! -f ".project-memory/status.sh" ] || exec bash ".project-memory/status.sh"
+  exit 0
+fi
 
 . "$(dirname "$0")/project-root.sh"
 project_roots || exit 0

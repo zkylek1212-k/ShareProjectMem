@@ -1,9 +1,12 @@
 # Resolve both roots from the caller. Older Git reports the common dir relative to cwd.
 real() { (cd -- "$1" 2>/dev/null && pwd -P); }
+path_key() {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
+}
 same() {
   local a b
   a="$(real "$1")" && b="$(real "$2")" || return 1
-  [ "$(printf '%s' "$a" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$b" | tr '[:upper:]' '[:lower:]')" ]
+  [ "$(path_key "$a")" = "$(path_key "$b")" ]
 }
 
 project_roots() {

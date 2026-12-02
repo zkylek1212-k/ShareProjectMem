@@ -177,7 +177,7 @@ cmd_link() {
     cmp -s "$T/$f" "$target/$f" || cp "$T/$f" "$target/$f"
     chmod +x "$target/$f"
   done
-  entry_files
+  bash "$MEM/sync-entry-files.sh" --upgrade "$T" >/dev/null
   install_hooks
   push_store "$S" "memory: link $key" "$key"
 }

@@ -31,8 +31,20 @@ function findGitBash() {
 }
 
 const run = (cwd, stdio) => {
-  const bash = process.platform === "win32" ? findGitBash() : "bash";
-  return spawnSync(bash, [script], { cwd, env: process.env, stdio, encoding: "utf8", windowsHide: true });
+  const windows = process.platform === "win32";
+  const bash = windows ? findGitBash() : "bash";
+  const env = { ...process.env };
+  if (windows) {
+    const bin = path.dirname(path.resolve(bash));
+    const usrBin = path.resolve(bin, "../usr/bin");
+    const pathVar = Object.keys(env).find((key) => key.toLowerCase() === "path") || "PATH";
+    const gitBins = [bin];
+    if (bin.toLowerCase() !== usrBin.toLowerCase() && existsSync(usrBin)) gitBins.push(usrBin);
+    const existing = (env[pathVar] || "").split(path.delimiter).filter((entry) =>
+      entry && !gitBins.some((dir) => path.resolve(entry).toLowerCase() === dir.toLowerCase()));
+    env[pathVar] = [...gitBins, ...existing].join(path.delimiter);
+  }
+  return spawnSync(bash, [script], { cwd, env, stdio, encoding: "utf8", windowsHide: true });
 };
 
 // Antigravity: hooks run in the plugin folder with the session as JSON on stdin, and must answer
