@@ -57,7 +57,7 @@ install_hooks() {
       fi
     done
   fi
-  if [ "$mode" != absolute ] && [ -n "$global_path" ]; then
+  if { [ "$mode" = global ] || [ "$mode" = legacy ]; } && [ -n "$global_path" ]; then
     case "$global_path" in
       /*|[A-Za-z]:/*|[A-Za-z]:\\*) sources+=("$global_path") ;;
       *) sources+=("$MAIN_ROOT/$global_path" "$CALLER_ROOT/$global_path") ;;
@@ -152,8 +152,10 @@ if [ "$mode" != absolute ]; then
       fi
     fi
   fi
-  global_path="$(git config --global --path --get core.hooksPath 2>/dev/null)"
-  if [ -n "$global_path" ]; then run_original "$global_path/$hook" "$@"; fi
+  if [ "$mode" = global ] || [ "$mode" = legacy ]; then
+    global_path="$(git config --global --path --get core.hooksPath 2>/dev/null)"
+    if [ -n "$global_path" ]; then run_original "$global_path/$hook" "$@"; fi
+  fi
 fi
 original="$0.pre-spm"
 if [ -f "$original" ] && [ -x "$original" ]; then "$original" "$@" || exit $?; fi

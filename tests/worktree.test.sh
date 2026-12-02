@@ -258,6 +258,27 @@ HOOK
 )
 git config --global --unset core.hooksPath
 
+# A tracked relative hooks path overrides the global hooks path.
+RELATIVE="$T/Relative override repo"; RELATIVE_GLOBAL="$T/Relative override global hooks"
+mkdir "$RELATIVE_GLOBAL"
+make_hook "$RELATIVE_GLOBAL/commit-msg"
+repo "$RELATIVE"
+(
+  cd "$RELATIVE"
+  mkdir .githooks
+  printf '#!/usr/bin/env bash\nexit 0\n' > .githooks/pre-commit
+  chmod +x .githooks/pre-commit
+  git add .githooks/pre-commit
+  git commit -qm 'track relative hook'
+  git config --local core.hooksPath .githooks
+  git config --global core.hooksPath "$(display_path "$RELATIVE_GLOBAL")"
+  bash "$HERE/install.sh" >/dev/null
+  ORIGINAL_LOG="$T/unexpected global commit-msg" ORIGINAL_EXIT=42 \
+    git commit -q --allow-empty -m relative-overrides-global || fail "relative hooks ran the global commit-msg"
+  [ ! -e "$T/unexpected global commit-msg" ] || fail "relative hooks invoked the global commit-msg"
+)
+git config --global --unset core.hooksPath
+
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*)
     ABS="$T/Absolute repo"
