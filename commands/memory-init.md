@@ -17,16 +17,18 @@ On macOS/Linux, run:
 bash "${CLAUDE_PLUGIN_ROOT}/scripts/init-memory.sh"
 ```
 
-2. Report exactly what it created vs skipped (it never overwrites existing files).
+2. Report what it created or refreshed. Existing memory content is preserved.
 
 3. Then fill in the two placeholder files from what you can actually verify about this repo —
    read the README, package/build files, and recent `git log` first. Do NOT invent status:
 
    - `.project-memory/STATE.md` — current milestone, macro progress, long-term tasks. Mark
      anything you inferred rather than confirmed as `Unverified`.
-   - `.project-memory/handoff.md` — fill the Handoff format sections (`## State` with
+   - Handoff draft — fill the Handoff format sections (`## State` with
      Agent/Branch/Commit from the real repo state, `## Verified`, `## Not verified`, `## Next`,
      `## Risks / do not`). If there is no work in flight, say so plainly rather than fabricating a task.
+     Save the draft with the main memory root's `commit-handoff.sh --base-rev <N> --file <draft>`
+     using the current `Rev` (initially `0`).
 
 4. Tell the user:
    - The memory and the generated `AGENTS.md` / `.agents/` are local to this clone (listed in
@@ -34,6 +36,5 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/init-memory.sh"
    - To share memory between computers, run `/memory-sync` (a OneDrive / Google Drive
      folder, or a private GitHub repository). Until then the handoff stays
      on this machine.
-   - Only `.githooks/`, `.gitattributes` and the `CLAUDE.md` block (instructions, no memory content)
-     may be committed, if the user wants. On every OTHER machine after cloning:
-     `git config core.hooksPath .githooks` (per-clone config; committing `.githooks/` does not enable it).
+   - Hooks are installed for the clone, using the common Git directory by default. Run the installer
+     on each clone. The `CLAUDE.md` block can be committed if the user wants these instructions shared.

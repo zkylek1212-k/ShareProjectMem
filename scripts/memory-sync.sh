@@ -15,13 +15,14 @@
 set -e
 export GIT_TERMINAL_PROMPT=0
 PLUGIN="$(cd "$(dirname "$0")/.." && pwd)"
+T="$PLUGIN/templates"
 CONF="${SPM_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/shared-project-memory}"
 MARKER=".workbench-memory.json"
 MEM=".project-memory"
 
 die() { echo "memory-sync: $*" >&2; exit 1; }
-real() { (cd "$1" 2>/dev/null && pwd -P); }
-same() { [ "$(real "$1" | tr '[:upper:]' '[:lower:]')" = "$(real "$2" | tr '[:upper:]' '[:lower:]')" ]; }
+. "$PLUGIN/scripts/project-root.sh"
+. "$PLUGIN/scripts/install-hooks.sh"
 windows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0;; esac; return 1; }
 is_link() { [ -L "$1" ]; }   # Git Bash reports junctions as links too
 make_link() {  # $1=target $2=link
@@ -29,11 +30,23 @@ make_link() {  # $1=target $2=link
   else ln -s "$1" "$2"; fi
 }
 safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | sed 's/^\./_/'; }
-gh_repo() {  # owner/repo from a GitHub URL or owner/repo, else empty
-  printf '%s' "$1" | sed -nE 's#^(https?://|git@)?(www\.)?(github\.com[/:])?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$#\4/\5#p' | sed 's/\.git$//'
+gh_remote_repo() {
+  printf '%s\n' "$1" | sed -nE 's#^(https?://github\.com/|(ssh://)?git@github\.com[:/])([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$#\3/\4#p' | sed 's/\.git$//'
+}
+gh_repo() {  # Store arguments may also be explicit owner/repo shorthand.
+  local repo
+  repo="$(gh_remote_repo "$1")"
+  if [ -n "$repo" ]; then printf '%s\n' "$repo"
+  else printf '%s\n' "$1" | sed -nE 's#^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$#\1/\2#p' | sed 's/\.git$//'; fi
 }
 store() { cat "$CONF/store" 2>/dev/null || true; }
 is_git_store() { [ -d "$1/.git" ]; }
+exclude_store_backups() {
+  local exclude="$1/.git/info/exclude"
+  is_git_store "$1" || return 0
+  mkdir -p -- "$(dirname "$exclude")"
+  grep -qxF '/.local-backups/' "$exclude" 2>/dev/null || printf '\n/.local-backups/\n' >> "$exclude"
+}
 
 # Memory is never public: a repo anonymous GitHub can read is refused. 404 = private or missing.
 refuse_public() {
@@ -52,7 +65,7 @@ set_store() {  # $1 = folder | owner/repo | URL
   if [ -d "$arg" ]; then
     dir="$(real "$arg")"
     if is_git_store "$dir"; then
-      repo="$(gh_repo "$(git -C "$dir" config --get remote.origin.url)")"
+      repo="$(gh_remote_repo "$(git -C "$dir" config --get remote.origin.url)")"
       [ -n "$repo" ] && refuse_public "$repo"
     else
       [ -f "$dir/$MARKER" ] || printf '{"provider":"folder"}\n' > "$dir/$MARKER"
@@ -80,32 +93,13 @@ differs() {
 }
 
 project_key() {
-  local r; r="$(gh_repo "$(git config --get remote.origin.url 2>/dev/null)")"
+  local r; r="$(gh_remote_repo "$(git -C "$MAIN_ROOT" config --get remote.origin.url 2>/dev/null)")"
   if [ -n "$r" ]; then echo "$(safe "${r%%/*}")/$(safe "${r#*/}")"
-  else echo "local/$(safe "$(basename "$PWD")")"; fi
+  else echo "local/$(safe "$(basename "$MAIN_ROOT")")"; fi
 }
 
-# AGENTS.md and the Antigravity rule are not tracked by the project: keep a copy (without the
-# generated block) in the store so another machine can recreate them, then regenerate the block.
-entry_files() {  # $1 = target
-  local pair proj saved
-  for pair in "AGENTS.md:AGENTS.md" ".agents/rules/shared-memory.md:shared-memory.md"; do
-    proj="${pair%%:*}"; saved="$1/entry/${pair#*:}"
-    [ -n "$(git ls-files -- "$proj")" ] && continue
-    if [ ! -e "$proj" ] && [ -f "$saved" ]; then mkdir -p "$(dirname "$proj")"; cp "$saved" "$proj"
-    elif [ -f "$proj" ] && [ ! -f "$saved" ]; then
-      mkdir -p "$1/entry"
-      awk '/<!-- BEGIN AUTO-MEMORY/{s=1} !s{print} /<!-- END AUTO-MEMORY -->/{s=0}' "$proj" > "$saved"
-    fi
-  done
-  [ -f "$MEM/sync-entry-files.sh" ] && bash "$MEM/sync-entry-files.sh" >/dev/null 2>&1 || true
-}
-
-exclude() {
-  local f p; f="$(git rev-parse --git-path info/exclude)"; mkdir -p "$(dirname "$f")"
-  for p in /.project-memory /AGENTS.md /.agents/rules/shared-memory.md; do
-    grep -qxF "$p" "$f" 2>/dev/null || printf '%s\n' "$p" >> "$f"
-  done
+entry_files() {
+  [ ! -f "$MEM/sync-entry-files.sh" ] || bash "$MEM/sync-entry-files.sh" --all-worktrees >/dev/null
 }
 
 push_store() {  # $1 = store, $2 = message, $3 = pathspec (optional)
@@ -116,9 +110,13 @@ push_store() {  # $1 = store, $2 = message, $3 = pathspec (optional)
   git -C "$1" add -A -- ${3:+"$3"}
   git -C "$1" diff --cached --quiet && return 0   # only line endings changed
   git -C "$1" commit -q -m "$2" -- ${3:+"$3"}
-  git -C "$1" push -q -u origin HEAD 2>/dev/null \
-    || { git -C "$1" pull -q --rebase --autostash && git -C "$1" push -q -u origin HEAD; } \
-    || echo "Committed in $1 but the push failed; run 'memory-sync.sh sync' later."
+  if git -C "$1" push -q -u origin HEAD 2>/dev/null; then return 0; fi
+  if git -C "$1" pull -q --rebase --autostash; then
+    git -C "$1" push -q -u origin HEAD && return 0
+  else
+    git -C "$1" rebase --abort 2>/dev/null || true
+  fi
+  echo "Committed in $1 but the push failed; run 'memory-sync.sh sync' later."
 }
 
 cmd_link() {
@@ -130,17 +128,24 @@ cmd_link() {
     esac
   done
   case "$prefer" in ""|local|shared) ;; *) die "--prefer takes local or shared" ;; esac
-  cd "$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository"
+  project_roots || die "no normal Git main worktree found"
   [ -n "$arg" ] && set_store "$arg"
+  cd "$MAIN_ROOT"
   local S; S="$(store)"
   [ -n "$S" ] && [ -d "$S" ] || die "no memory store on this machine yet: memory-sync.sh link <folder | owner/repo>"
+  exclude_store_backups "$S"
   [ -z "$(git ls-files -- "$MEM")" ] || die "this repository tracks $MEM. Run: git rm -r --cached $MEM && git commit, then link again."
 
-  local key target backup
+  local key target backup label="Linked" link_path="$MEM"
   key="$(project_key)"; target="$S/$key"
+  if ! same "$MAIN_ROOT" "$CALLER_ROOT"; then
+    label="Linked (main worktree)"
+    link_path="$MAIN_ROOT/$MEM"
+  fi
   if is_link "$MEM"; then
     same "$MEM" "$target" || die "$MEM already links to $(real "$MEM" || echo '?'). Remove that link (rm $MEM deletes only the link) and link again."
-    echo "Already linked: $MEM -> $target"
+    if [ "$label" = Linked ]; then echo "Already linked: $MEM -> $target"
+    else echo "$label: $link_path -> $target"; fi
   else
     local here=0 there=0
     [ -f "$MEM/handoff.md" ] && here=1
@@ -163,16 +168,17 @@ cmd_link() {
     fi
     mkdir -p "$(dirname "$target")"
     make_link "$target" "$MEM"
-    echo "Linked: $MEM -> $target"
+    echo "$label: $link_path -> $target"
   fi
 
   # The store's scripts follow the plugin (an old commit-handoff.sh may predate today's rules)
   local f
   for f in status.sh sync-entry-files.sh commit-handoff.sh; do
-    diff -q --strip-trailing-cr "$PLUGIN/templates/$f" "$target/$f" >/dev/null 2>&1 || cp "$PLUGIN/templates/$f" "$target/$f"
+    cmp -s "$T/$f" "$target/$f" || cp "$T/$f" "$target/$f"
+    chmod +x "$target/$f"
   done
-  entry_files "$target"
-  exclude
+  bash "$MEM/sync-entry-files.sh" --upgrade "$T" >/dev/null
+  install_hooks
   push_store "$S" "memory: link $key" "$key"
 }
 
@@ -180,15 +186,16 @@ cmd_sync() {
   local S; S="$(store)"
   [ -n "$S" ] || die "no memory store on this machine yet: memory-sync.sh link <folder | owner/repo>"
   if is_git_store "$S"; then
+    exclude_store_backups "$S"
     push_store "$S" "memory: sync from $(hostname 2>/dev/null || echo this computer)"
-    git -C "$S" pull -q --rebase --autostash || { git -C "$S" rebase --abort 2>/dev/null; die "pull failed; resolve in $S"; }
+    git -C "$S" pull -q --rebase --autostash || { git -C "$S" rebase --abort 2>/dev/null || true; die "pull failed; resolve in $S"; }
     [ "$(git -C "$S" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)" = 0 ] || git -C "$S" push -q
     echo "Synced: $S"
   else
     echo "Folder store ($S): your cloud client syncs it."
   fi
-  if top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    cd "$top"; is_link "$MEM" && entry_files "$(real "$MEM")"
+  if project_roots; then
+    cd "$MAIN_ROOT"; is_link "$MEM" && entry_files
   fi
   return 0
 }
@@ -197,12 +204,14 @@ cmd_status() {
   local S; S="$(store)"
   echo "Store:   ${S:-none (memory-sync.sh link <folder | owner/repo>)}"
   [ -n "$S" ] && { is_git_store "$S" && echo "Kind:    private git repo ($(git -C "$S" config --get remote.origin.url))" || echo "Kind:    synced folder"; }
-  if top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-    cd "$top"
-    echo "Project: $(project_key)"
-    if is_link "$MEM"; then echo "Memory:  linked -> $(real "$MEM")"
-    elif [ -d "$MEM" ]; then echo "Memory:  local only (not shared)"
-    else echo "Memory:  none"; fi
+  if project_roots; then
+    cd "$MAIN_ROOT"
+    echo "Main root: $MAIN_ROOT"
+    echo "Worktree: $CALLER_ROOT"
+    echo "Project key: $(project_key)"
+    if is_link "$MEM"; then echo "Memory state: linked -> $(real "$MEM")"
+    elif [ -d "$MEM" ]; then echo "Memory state: local only (not shared)"
+    else echo "Memory state: none"; fi
   fi
 }
 

@@ -1,69 +1,103 @@
 #!/usr/bin/env bash
-# Regenerate the AUTO-MEMORY block inside the entry files that Codex, Antigravity and (without the
-# plugin) Claude Code auto-load at startup.
-#
-# WHY: those tools auto-load STATIC FILES (AGENTS.md, .agents/rules/*, .claude/rules/*) but cannot
-# run a command and inject its output the way the plugin's SessionStart hook can. So instead of
-# asking them to run status.sh, we derive the current handoff INTO the files they already read.
-#
-# handoff.md remains the single source of truth. The block below is GENERATED - never hand-edited.
-# Part of the shared-project-memory plugin; run by commit-handoff.sh and memory-sync.sh. Entry files tracked by the project repository are never written.
-
+# Regenerate local startup entries from the main worktree's handoff.
 set -e
-MEM="$(cd "$(dirname "$0")" && pwd)"
-REPO="$(cd "$MEM/.." && pwd)"
-cd "$REPO"
-
+MEM="$(cd -- "$(dirname "$0")" && pwd)"
+MAIN_ROOT="$(cd -- "$MEM/.." && pwd -P)"
 [ -f "$MEM/handoff.md" ] || exit 0
 
 BEGIN_MARK="<!-- BEGIN AUTO-MEMORY (generated from .project-memory/handoff.md - do not edit) -->"
 END_MARK="<!-- END AUTO-MEMORY -->"
-
 BLOCK="$(mktemp)"
-trap 'rm -f "$BLOCK"' EXIT
+TEMP=""
+trap 'rm -f -- "$BLOCK"; [ -z "$TEMP" ] || rm -f -- "$TEMP"' EXIT
+MEM_PATH="$MEM"
+if command -v cygpath >/dev/null 2>&1; then MEM_PATH="$(cygpath -am "$MEM")"; fi
 
-{
-  printf '%s\n\n' "$BEGIN_MARK"
-  printf '## Current shared memory (tier 1 - auto-generated, do not edit here)\n\n'
-  printf 'You already have the current handoff below. Do NOT re-read `.project-memory/handoff.md`.\n'
-  printf 'Read `STATE.md` / `DECISIONS.md` / `PROTOCOL.md` only on demand.\n'
-  printf 'For the freshest copy plus a remote-drift check, run `bash .project-memory/status.sh`.\n\n'
-  printf -- '---\n\n'
-  cat "$MEM/handoff.md"
-  printf '\n%s\n' "$END_MARK"
-} > "$BLOCK"
-
-inject() {
-  local f="$1"
-  [ -f "$f" ] || return 0
-  # The project tracks this file itself (e.g. a team AGENTS.md): writing the handoff into it would
-  # turn memory into a pending change of the project repository, so leave it alone.
-  if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then
-    echo "  skipped (tracked by the project): $f"
-    return 0
-  fi
-  if grep -qF "$BEGIN_MARK" "$f"; then
-    # replace everything between the markers (inclusive) with the new block
-    awk -v b="$BEGIN_MARK" -v e="$END_MARK" -v bf="$BLOCK" '
-      $0 == b { while ((getline line < bf) > 0) print line; close(bf); skip=1; next }
-      skip && $0 == e { skip=0; next }
-      !skip { print }
-    ' "$f" > "$f.spmtmp" && mv "$f.spmtmp" "$f"
-  else
-    printf '\n' >> "$f"
-    cat "$BLOCK" >> "$f"
-  fi
-  echo "  synced: $f"
+g() { git -C "$WORKTREE" "$@"; }
+tracked() { [[ $'\n'"$tracked_entries"$'\n' = *$'\n'"$1"$'\n'* ]]; }
+path_key() {
+  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*|Darwin) printf '%s' "$1" | tr '[:upper:]' '[:lower:]' ;; *) printf '%s' "$1" ;; esac
+}
+strip_block() {
+  awk '
+    { sub(/\r$/, "") }
+    /^<!-- BEGIN AUTO-MEMORY/ { skip=1; next }
+    /^<!-- END AUTO-MEMORY -->/ { skip=0; next }
+    !skip && NF { for (; blank; blank--) print ""; print; next }
+    !skip { blank++ }
+  ' "$1"
 }
 
-tracked() { git ls-files --error-unmatch -- "$1" >/dev/null 2>&1; }
+warn_legacy() {
+  local marker="$common/spm-manual-draft-upgrade"
+  if [ ! -e "$marker" ] && grep -qE '8000 bytes|bash \.project-memory/commit-handoff\.sh "' "$1"; then
+    printf 'Older handoff instructions were kept in a customized or tracked file (%s). Update them to use --base-rev, --file and the 500-character limit.\n' "${2:-$1}" >&2
+    touch "$marker"
+  fi
+}
 
-# Claude Code loads .claude/rules/*.md at startup. With the shared-project-memory plugin its
-# SessionStart hook already injects live memory and a static copy would only duplicate it, so the
-# file exists only while the plugin is absent. Claude Code reads the user profile on Windows, which
-# can differ from Git Bash's $HOME.
+upgrade_default() {
+  local file="$1" template="$2" expected digest
+  [ -f "$file" ] && [ ! -L "$file" ] || return 0
+  # Exact v1.4.0 template hashes, after CRLF normalization and removal of generated blocks.
+  case "$template" in
+    AGENTS.md) expected=1f23293c72e10d6974fe872107a6e6fdfd5562f9a65bc13eb8a335772f27ce99 ;;
+    shared-memory.md) expected=de36ac5ca07ab42770c6514b51634fa48ea8131b51f61e259a6fd120dc05cfbe ;;
+    memory/PROTOCOL.md) expected=1e484be3196fec673b6151e01409705d3d2742234e6b90c4f514d9078232fa9c ;;
+  esac
+  if command -v sha256sum >/dev/null 2>&1; then
+    digest="$(sed $'s/\r$//' "$file" | sha256sum)"
+  else
+    digest="$(sed $'s/\r$//' "$file" | shasum -a 256)"
+  fi
+  if [ "${digest%% *}" = "$expected" ]; then
+    cp -- "$upgrade/$template" "$file"
+  else
+    warn_legacy "$file" "${3:-$file}"
+  fi
+}
+
+inject() {
+  local f="$WORKTREE/$1" saved="$MEM/entry/${1##*/}"
+  if tracked "$1"; then
+    if [ -n "$upgrade" ] && [ -f "$f" ]; then warn_legacy "$f"; fi
+    return 0
+  fi
+  [ ! -L "$f" ] && { [ ! -e "$f" ] || [ -f "$f" ]; } || return 0
+  [ -d "${f%/*}" ] || mkdir -p -- "${f%/*}"
+  TEMP="$f.spmtmp.$$.$RANDOM"
+  if [ -f "$f" ]; then
+    strip_block "$f" > "$TEMP"
+    if [ "$1" = "$CLAUDE_ENTRY" ]; then
+      if [ "$(cat "$TEMP")" = "$OLD_CLAUDE_HEADER" ]; then printf '%s\n' "$CLAUDE_HEADER" > "$TEMP"; fi
+    elif [ -n "$upgrade" ]; then
+      upgrade_default "$TEMP" "${1##*/}" "$f"
+    fi
+  elif [ "$1" != "$CLAUDE_ENTRY" ] && [ -f "$saved" ]; then
+    strip_block "$saved" > "$TEMP"
+  elif [ "$1" = "$CLAUDE_ENTRY" ]; then
+    printf '%s\n' "$CLAUDE_HEADER" > "$TEMP"
+  elif [ -n "$upgrade" ]; then
+    cat "$upgrade/${1##*/}" > "$TEMP"
+  else
+    printf '# Shared project memory\n' > "$TEMP"
+  fi
+  # Seed a missing portable template from the main entry and preserve existing custom bodies.
+  if [ "$1" != "$CLAUDE_ENTRY" ] && [ "$LINKED" = 0 ] && [ ! -e "$saved" ] && [ ! -L "$saved" ]; then
+    mkdir -p "$MEM/entry"
+    cp -- "$TEMP" "$saved"
+  fi
+  cat "$BLOCK" >> "$TEMP"
+  mv -f -- "$TEMP" "$f"
+  TEMP=""
+}
+
 CLAUDE_ENTRY=".claude/rules/shared-memory.md"
 CLAUDE_HEADER="# Shared project memory
+
+Generated by .project-memory/sync-entry-files.sh while the shared-project-memory plugin is absent.
+Local to this clone. The current handoff is below."
+OLD_CLAUDE_HEADER="# Shared project memory
 
 Canonical cross-agent memory is \`.project-memory/\`; the current handoff is below.
 Before finishing, apply the memory-update criteria in \`.project-memory/PROTOCOL.md\` and save with
@@ -71,23 +105,85 @@ Before finishing, apply the memory-update criteria in \`.project-memory/PROTOCOL
 Generated by .project-memory/sync-entry-files.sh while the shared-project-memory plugin is not
 installed. Local to this clone - never commit it."
 CLAUDE_PLUGINS="${CLAUDE_CONFIG_DIR:-${USERPROFILE:-$HOME}/.claude}/plugins/installed_plugins.json"
-if grep -qs '"shared-project-memory@' "$CLAUDE_PLUGINS"; then
-  # remove only our own file: header + generated block, nothing the user added
-  if [ -f "$CLAUDE_ENTRY" ] && ! tracked "$CLAUDE_ENTRY" \
-     && [ "$(awk -v b="$BEGIN_MARK" -v e="$END_MARK" '$0 == b { skip=1 } !skip { print } skip && $0 == e { skip=0 }' "$CLAUDE_ENTRY")" = "$CLAUDE_HEADER" ]; then
-    rm -f "$CLAUDE_ENTRY"
-    echo "  removed (the plugin injects memory): $CLAUDE_ENTRY"
+
+refresh() {
+  local WORKTREE LINKED=0 path=.project-memory branch handoff_branch header tracked_entries
+  local entries=(AGENTS.md .agents/rules/shared-memory.md "$CLAUDE_ENTRY")
+  WORKTREE="$(cd -- "$1" 2>/dev/null && pwd -P)" || return 0
+  if [ "$(path_key "$WORKTREE")" != "$(path_key "$MAIN_ROOT")" ]; then
+    LINKED=1
+    path="$MEM_PATH"
   fi
-elif [ ! -f "$CLAUDE_ENTRY" ] && ! tracked "$CLAUDE_ENTRY"; then
-  mkdir -p "$(dirname "$CLAUDE_ENTRY")"
-  printf '%s\n' "$CLAUDE_HEADER" > "$CLAUDE_ENTRY"
-  EXCLUDE="$(git rev-parse --git-path info/exclude 2>/dev/null || true)"
-  if [ -n "$EXCLUDE" ] && ! grep -qxF "/$CLAUDE_ENTRY" "$EXCLUDE" 2>/dev/null; then
-    mkdir -p "$(dirname "$EXCLUDE")"
-    printf '/%s\n' "$CLAUDE_ENTRY" >> "$EXCLUDE"
+  branch="$(g symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [ -z "$branch" ] && branch="$(g rev-parse --short HEAD 2>/dev/null)"; then branch="detached@$branch"; fi
+  handoff_branch="$(awk '/^- Branch:/ {sub(/^- Branch:[[:space:]]*/, ""); sub(/[[:space:]]+$/, ""); if (NF && $0 !~ /^</) {print; exit}}' "$MEM/handoff.md")"
+  {
+    printf '\n%s\n\n' "$BEGIN_MARK"
+    if [ -n "$handoff_branch" ] && [ -n "$branch" ] && [ "$handoff_branch" != "$branch" ]; then
+      printf "> Branch notice: handoff describes branch '%s', current worktree is on '%s'.\n\n" "$handoff_branch" "$branch"
+    fi
+    printf '## Current shared memory (tier 1 - auto-generated, do not edit here)\n\n'
+    printf 'Memory root: `%s`. The current handoff is below.\n' "$path"
+    printf 'For full startup memory and remote sync, run `bash "%s/status.sh"`.\n' "$path"
+    printf 'Read `%s/PROTOCOL.md`, `%s/STATE.md` and `%s/DECISIONS.md` on demand.\n' "$path" "$path" "$path"
+    printf 'Save a draft of at most 500 characters with `bash "%s/commit-handoff.sh" --base-rev <N> --file <draft>`.\n\n' "$path"
+    cat "$MEM/handoff.md"
+    printf '\n%s\n' "$END_MARK"
+  } > "$BLOCK"
+
+  # --no-checkout worktrees can have an empty index and still track entries in HEAD.
+  tracked_entries="$(g ls-files -- "${entries[@]}" 2>/dev/null || true; g ls-tree -r --name-only HEAD -- "${entries[@]}" 2>/dev/null || true)"
+  inject AGENTS.md
+  inject .agents/rules/shared-memory.md
+  if [ -n "$upgrade" ] && [ "$LINKED" = 0 ]; then
+    for entry in AGENTS.md shared-memory.md; do
+      if [ ! -e "$MEM/entry/$entry" ] && [ ! -L "$MEM/entry/$entry" ]; then
+        mkdir -p -- "$MEM/entry"
+        cp -- "$upgrade/$entry" "$MEM/entry/$entry"
+      fi
+    done
   fi
+  if grep -qs '"shared-project-memory@' "$CLAUDE_PLUGINS"; then
+    if [ -f "$WORKTREE/$CLAUDE_ENTRY" ] && ! tracked "$CLAUDE_ENTRY"; then
+      header="$(strip_block "$WORKTREE/$CLAUDE_ENTRY")"
+      if [ "$header" = "$CLAUDE_HEADER" ] || [ "$header" = "$OLD_CLAUDE_HEADER" ]; then
+        rm -f -- "$WORKTREE/$CLAUDE_ENTRY"
+      fi
+    fi
+  else
+    inject "$CLAUDE_ENTRY"
+  fi
+}
+common="$(git -C "$MAIN_ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+upgrade=""
+if [ -n "$common" ]; then
+  case "$common" in /*|[A-Za-z]:/*) ;; *) common="$MAIN_ROOT/$common" ;; esac
+  exclude="$common/info/exclude"
+  mkdir -p -- "$(dirname "$exclude")"
+  for p in /.project-memory /AGENTS.md /.agents/rules/shared-memory.md /.claude/rules/shared-memory.md; do
+    grep -qxF "$p" "$exclude" 2>/dev/null || printf '\n%s\n' "$p" >> "$exclude"
+  done
 fi
 
-inject "AGENTS.md"
-inject ".agents/rules/shared-memory.md"
-grep -qs '"shared-project-memory@' "$CLAUDE_PLUGINS" || inject "$CLAUDE_ENTRY"
+case "${1:-}" in
+  --worktree) [ "$#" = 2 ] || exit 1; refresh "$2" ;;
+  --upgrade|--all-worktrees)
+    if [ "$1" = --upgrade ]; then
+      [ "$#" = 2 ] && [ -n "$common" ] || exit 1
+      upgrade="$2"
+      upgrade_default "$MEM/PROTOCOL.md" memory/PROTOCOL.md
+      for f in AGENTS.md shared-memory.md; do upgrade_default "$MEM/entry/$f" "$f"; done
+    fi
+    if [ -z "$common" ]; then refresh "$MAIN_ROOT"; exit; fi
+    git -C "$MAIN_ROOT" worktree list --porcelain |
+      while IFS= read -r line; do
+        case "$line" in
+          'worktree '*) worktree="${line#worktree }" ;;
+          bare) worktree="" ;;
+          '') [ -z "${worktree:-}" ] || refresh "$worktree"; worktree="" ;;
+        esac
+      done
+    ;;
+  '') refresh "$(git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$MAIN_ROOT")" ;;
+  *) printf 'Usage: %s [--worktree <dir> | --all-worktrees | --upgrade <templates>]\n' "$0" >&2; exit 1 ;;
+esac

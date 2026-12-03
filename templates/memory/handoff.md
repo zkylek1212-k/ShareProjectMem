@@ -1,6 +1,7 @@
 # Latest Handoff
 
 ## State
+- Rev: 0
 - Updated: <YYYY-MM-DD HH:MM TZ>
 - Agent: <Claude Code | Codex | Antigravity>
 - Task: <本次任務>

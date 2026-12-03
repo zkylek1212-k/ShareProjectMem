@@ -17,15 +17,17 @@ not diligence.
 
 If the threshold is met:
 
-1. Rewrite `.project-memory/handoff.md` in the Handoff format of `PROTOCOL.md`: `## State`
+1. Use the main worktree's memory root (`.project-memory` in the main worktree; the absolute path
+   shown by startup in linked worktrees). Record the current handoff's `Rev` (`0` if absent) and
+   write a separate draft in the Handoff format of `PROTOCOL.md`: `## State`
    (Updated, Agent, Task, Branch, Commit from `git rev-parse --short HEAD` or `Uncommitted`, Done),
    `## Verified`, `## Not verified`, `## Next`, `## Risks / do not`. "Next" must be concrete enough
-   to execute without this conversation. Keep it under 8000 bytes: move the previous handoff's
-   finished-event detail to `.project-memory/archive/<YYYY-MM-DD>-<topic>.md` first if it is worth
+   to execute without this conversation. Aim for at most 500 characters. Move the previous handoff's
+   finished-event detail to `<memory root>/archive/<YYYY-MM-DD>-<topic>.md` first if it is worth
    keeping.
-2. Update `.project-memory/STATE.md` **only** if a milestone, macro status, major blocker, or
+2. Update `STATE.md` in the memory root **only** if a milestone, macro status, major blocker, or
    cross-module plan changed.
-3. Append to `.project-memory/DECISIONS.md` **only** for a durable architectural decision — add a
+3. Append to `DECISIONS.md` in the memory root **only** for a durable architectural decision — add a
    row to the Quick Index and a new section below. Never rewrite an existing decision; supersede it.
 4. Run the relevant tests or validation and record the actual command and result under
    `## Verified`; anything failed or not run goes under `## Not verified` — never record an
@@ -34,10 +36,12 @@ If the threshold is met:
 6. **Save the memory** so other agents and other machines receive it:
 
 ```bash
-bash .project-memory/commit-handoff.sh "docs(memory): <one-line summary of this session>"
+bash "$memory_root/commit-handoff.sh" --base-rev "$read_rev" --file "$draft" "docs(memory): update handoff"
 ```
 
-   It regenerates the block Codex and Antigravity auto-load, then saves according to where
+   Use the revision read before drafting. On conflict, keep the draft, reconcile it against the
+   latest handoff and retry with that revision. A successful write refreshes the worktree entries
+   and saves according to where
    `.project-memory` points (set with the plugin's `memory-sync.sh link`) — a plain folder: stays on this machine; OneDrive / Google Drive folder:
    the cloud client uploads it; private GitHub repository: committed and pushed there. It never
    commits to the project repository. Tell the user what it printed; if memory sync is off, say the
